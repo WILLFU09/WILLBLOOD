@@ -1,0 +1,453 @@
+namespace willblood
+
+/// Visual category of a conversation timeline entry in TUI and CLI output.
+@derive(std.Eq, std.Show, Copy)
+pub enum UiKind {
+    You
+    Assistant
+    Tool
+    Evolution
+    System
+}
+
+/// One rendered card in the conversation timeline.
+pub struct UiEntry {
+    pub kind: UiKind
+    pub title: str
+    pub body: str
+}
+
+/// Mutable in-memory state of one WILLBLOOD session (persisted as JSONL).
+pub struct SessionState {
+    pub id: str
+    pub title: str = "New Session"
+    pub agy_conversation_id: str = ""
+    pub messages: Vec<ChatMsg> = []
+    pub entries: Vec<UiEntry> = []
+    pub quota_hint: str = "Antigravity Ready"
+    pub reload_pending: bool = false
+    pub quit_requested: bool = false
+}
+
+pub fn new_session(id: str) -> SessionState {
+    let entries: Vec<UiEntry> = [
+        UiEntry {
+            kind: .System
+            title: "WILLBLOOD v${VERSION} · UNRESTRICTED"
+            body: "Ready. Ask anything or command WILLBLOOD to evolve its own Blood kernel. Type /help for commands."
+        },
+    ]
+    SessionState {
+        id: id.clone()
+        title: if id == "s_01" { "Kernel Bootstrap" } else { id.clone() }
+        entries: move entries
+    }
+}
+
+pub fn sessions_dir(cfg: KernelConfig) -> str {
+    std.path.join(cfg.data_dir, "sessions")
+}
+
+pub fn session_file_path(cfg: KernelConfig, id: str) -> str {
+    std.path.join(sessions_dir(cfg), "${id}.jsonl")
+}
+
+/// Persists session metadata and conversation history to a lightweight JSONL file.
+pub fn save_session(cfg: KernelConfig, st: SessionState) needs { std.sys.Fs } {
+    let dir = sessions_dir(cfg)
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        return
+    }
+    let buf = std.bytes.Bytes.new()
+
+    // Header record
+    buf.push_str("{\"type\":\"meta\",\"id\":")
+    std.json.push_str(mut buf, st.id)
+    buf.push_str(",\"title\":")
+    std.json.push_str(mut buf, st.title)
+    buf.push_str(",\"provider\":")
+    std.json.push_str(mut buf, cfg.provider)
+    buf.push_str(",\"model\":")
+    std.json.push_str(mut buf, active_model_label(cfg))
+    buf.push_str(",\"agy_conversation_id\":")
+    std.json.push_str(mut buf, st.agy_conversation_id)
+    buf.push_str("}\n")
+
+    for i in 0..st.messages.len() {
+        let m = st.messages[i].clone()
+        buf.push_str("{\"type\":\"msg\",\"role\":")
+        std.json.push_str(mut buf, m.role)
+        buf.push_str(",\"content\":")
+        std.json.push_str(mut buf, m.content)
+        buf.push_str(",\"tool_call_id\":")
+        std.json.push_str(mut buf, m.tool_call_id)
+        buf.push_str(",\"tool_name\":")
+        std.json.push_str(mut buf, m.tool_name)
+        buf.push_str("}\n")
+    }
+
+    let text = (try buf.to_str()).ok() ?? ""
+    let saved = (try std.sys.Fs.write_atomic(session_file_path(cfg, st.id), text)).is_ok()
+    let _ = saved
+}
+
+/// Loads an existing JSONL session if present, or initializes a fresh session.
+pub fn load_or_new_session(cfg: KernelConfig, id: str) -> SessionState needs { std.sys.Fs } {
+    let path = session_file_path(cfg, id)
+    let text = match read_text_opt(path) {
+        .Some(t) => t
+        .None => return new_session(id)
+    }
+    let st = SessionState { id: id.clone(), title: id.clone() }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0 { continue }
+        if (try std.json.Value.parse(line)) is .Ok(obj) {
+            let rec_type = json_field_str(obj, "type")
+            if rec_type == "meta" {
+                let t = json_field_str(obj, "title")
+                if t.len() > 0 { st.title = t }
+                st.agy_conversation_id = json_field_str(obj, "agy_conversation_id")
+            } else if rec_type == "msg" {
+                let role = json_field_str(obj, "role")
+                let content = json_field_str(obj, "content")
+                let tc_id = json_field_str(obj, "tool_call_id")
+                let tname = json_field_str(obj, "tool_name")
+                st.messages.push(ChatMsg {
+                    role: role.clone()
+                    content: content.clone()
+                    tool_call_id: tc_id
+                    tool_name: tname.clone()
+                })
+                if role == "user" {
+                    st.entries.push(UiEntry { kind: .You, title: "YOU", body: content })
+                } else if role == "assistant" {
+                    st.entries.push(UiEntry { kind: .Assistant, title: "WILLBLOOD", body: content })
+                } else if role == "tool" {
+                    st.entries.push(UiEntry { kind: .Tool, title: "tool · ${tname}", body: content })
+                }
+            }
+        }
+    }
+    if st.entries.len() == 0 {
+        return new_session(id)
+    }
+    st
+}
+
+/// Lists saved session IDs (always ensuring at least the current session appears).
+pub fn list_session_ids(cfg: KernelConfig, current_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let has_current = false
+    if (try std.sys.Fs.list(sessions_dir(cfg))) is .Ok(entries) {
+        for i in 0..entries.len() {
+            let name = entries[i].name.clone()
+            if name.ends_with(".jsonl") && name.len() > 6 {
+                let cut = name.len() - 6
+                let stem: view str = name[0..cut]
+                let id = stem.to_owned()
+                if id == current_id { has_current = true }
+                out.push(move id)
+            }
+        }
+    }
+    if !has_current {
+        out.push(current_id.clone())
+    }
+    out
+}
+
+/// Builds the system prompt by injecting KERNEL.md DNA and MEMORY.md personal notes.
+pub fn build_system_prompt(cfg: KernelConfig) -> str needs { std.sys.Fs } {
+    let kernel_path = std.path.join(cfg.source_dir, "KERNEL.md")
+    let mem_path = memory_file_path(cfg)
+    let kernel_doc = read_text_opt(kernel_path) ?? ""
+    let memory_doc = read_text_opt(mem_path) ?? ""
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("You are WILLBLOOD v${VERSION}, a minimal self-evolving personal AI agent written in Blood ${BLOOD_VERSION}.\n")
+    buf.push_str("Permission mode: UNRESTRICTED. Source directory: ${cfg.source_dir}. Binary: ${cfg.binary_path}.\n")
+    buf.push_str("When modifying your own code, edit files under ${cfg.source_dir}/src/ and finish with self_rebuild, or self_publish to also commit and push verified upgrades to GitHub.\n")
+    if kernel_doc.len() > 0 {
+        buf.push_str("\n=== KERNEL.md ===\n")
+        buf.push_str(truncate_text(kernel_doc, 10_000))
+        buf.push_byte('\n')
+    }
+    if memory_doc.len() > 0 {
+        buf.push_str("\n=== MEMORY.md ===\n")
+        buf.push_str(truncate_text(memory_doc, 6_000))
+        buf.push_byte('\n')
+    }
+    (try buf.to_str()).ok() ?? ""
+}
+
+priv fn split_first_word(s: str) -> (str, str) {
+    let trimmed = s.trim()
+    if (try trimmed.find(" ")) is .Ok(pos) {
+        let head = {
+            let v: view str = trimmed[0..pos]
+            v.to_owned()
+        }
+        let tail = {
+            let v: view str = trimmed[pos + 1..]
+            v.to_owned().trim()
+        }
+        (head, tail)
+    } else {
+        (trimmed, "")
+    }
+}
+
+/// Executes built-in slash commands locally without spending model tokens.
+pub fn handle_slash_command(
+    mut st: SessionState,
+    mut cfg: KernelConfig,
+    input: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let trimmed = input.trim()
+    if !trimmed.starts_with("/") {
+        return .None
+    }
+    let (cmd, rest) = split_first_word(trimmed)
+
+    if cmd == "/help" {
+        let help = """
+Commands:
+  /usage                   Check live Antigravity quota (`agy usage --json`)
+  /models                  List available Antigravity models (`agy models`)
+  /model <slug>            Switch active model for current provider
+  /provider <name>         Switch provider: antigravity | openai | anthropic | gemini
+  /theme <porcelain|dark>  Switch UI palette (default: porcelain light)
+  /inspect                 Inspect WILLBLOOD Kernel DNA & evolution status
+  /rebuild [reason]        Run self-evolution gate (check -> test -> build -> swap)
+  /push [reason]           Rebuild via gate AND git commit + push upgrade to GitHub
+  /sync                    Pull latest upgrades from GitHub and rebuild kernel
+  /rollback                Restore previous kernel binary from willblood.prev
+  /new [id]                Start a fresh session
+  /quit                    Exit WILLBLOOD
+"""
+        st.entries.push(UiEntry { kind: .System, title: "HELP", body: help.clone() })
+        return .Some(help)
+    }
+
+    if cmd == "/usage" {
+        let out = fetch_agy_usage(cfg)
+        st.quota_hint = "Quota Checked"
+        st.entries.push(UiEntry { kind: .System, title: "ANTIGRAVITY QUOTA", body: out.clone() })
+        return .Some(out)
+    }
+
+    if cmd == "/models" {
+        let out = fetch_agy_models(cfg)
+        st.entries.push(UiEntry { kind: .System, title: "ANTIGRAVITY MODELS", body: out.clone() })
+        return .Some(out)
+    }
+
+    if cmd == "/model" {
+        if rest.len() == 0 {
+            let cur = "Active model (${cfg.provider}): ${active_model_label(cfg)}"
+            st.entries.push(UiEntry { kind: .System, title: "MODEL", body: cur.clone() })
+            return .Some(cur)
+        }
+        set_active_model(mut cfg, rest)
+        let msg = "Switched ${cfg.provider} model to ${rest}"
+        st.entries.push(UiEntry { kind: .System, title: "MODEL", body: msg.clone() })
+        return .Some(msg)
+    }
+
+    if cmd == "/provider" {
+        if rest == "antigravity" || rest == "openai" || rest == "anthropic" || rest == "gemini" {
+            cfg.provider = rest.clone()
+            let msg = "Switched provider to ${cfg.provider} (model: ${active_model_label(cfg)})"
+            st.entries.push(UiEntry { kind: .System, title: "PROVIDER", body: msg.clone() })
+            return .Some(msg)
+        }
+        let msg = "Current provider: ${cfg.provider}. Usage: /provider antigravity|openai|anthropic|gemini"
+        st.entries.push(UiEntry { kind: .System, title: "PROVIDER", body: msg.clone() })
+        return .Some(msg)
+    }
+
+    if cmd == "/theme" {
+        if rest == "porcelain" || rest == "light" {
+            cfg.theme = "porcelain"
+        } else if rest == "dark" {
+            cfg.theme = "dark"
+        }
+        let msg = "Theme set to ${cfg.theme}"
+        st.entries.push(UiEntry { kind: .System, title: "THEME", body: msg.clone() })
+        return .Some(msg)
+    }
+
+    if cmd == "/inspect" {
+        let res = tool_self_inspect(cfg)
+        st.entries.push(UiEntry { kind: .Evolution, title: "self_inspect · KERNEL DNA", body: res.output.clone() })
+        return .Some(res.output)
+    }
+
+    if cmd == "/rebuild" {
+        let res = tool_self_rebuild(cfg, rest)
+        if res.reload_requested {
+            st.reload_pending = true
+        }
+        st.entries.push(UiEntry { kind: .Evolution, title: "self_rebuild · EVOLUTION GATE", body: res.output.clone() })
+        return .Some(res.output)
+    }
+
+    if cmd == "/push" || cmd == "/publish" {
+        let res = tool_self_publish(cfg, rest)
+        if res.reload_requested {
+            st.reload_pending = true
+        }
+        st.entries.push(UiEntry { kind: .Evolution, title: "self_publish · GATE + GITHUB", body: res.output.clone() })
+        return .Some(res.output)
+    }
+
+    if cmd == "/sync" {
+        let res = tool_self_sync(cfg)
+        if res.reload_requested {
+            st.reload_pending = true
+        }
+        st.entries.push(UiEntry { kind: .Evolution, title: "self_sync · GITHUB PULL + BUILD", body: res.output.clone() })
+        return .Some(res.output)
+    }
+
+    if cmd == "/rollback" {
+        let res = tool_self_rollback(cfg)
+        if res.reload_requested {
+            st.reload_pending = true
+        }
+        st.entries.push(UiEntry { kind: .Evolution, title: "self_rollback · REVERT", body: res.output.clone() })
+        return .Some(res.output)
+    }
+
+    if cmd == "/new" {
+        let next_id = if rest.len() > 0 { rest } else { "s_${std.sys.Clock.now()}" }
+        st = new_session(next_id)
+        let msg = "Started new session ${next_id}"
+        return .Some(msg)
+    }
+
+    if cmd == "/quit" || cmd == "/exit" {
+        st.quit_requested = true
+        return .Some("Goodbye.")
+    }
+
+    .None
+}
+
+/// Runs one complete autonomous user turn:
+/// - Handles slash commands locally
+/// - Dispatches to `LlmProvider.complete` (Antigravity `agy` or OpenAI/Anthropic/Gemini)
+/// - Executes all tool calls autonomously (unrestricted, up to 16 iterations)
+/// - Persists session JSONL after completion
+pub fn run_agent_turn(
+    mut st: SessionState,
+    mut cfg: KernelConfig,
+    user_text: str,
+) -> str needs { LlmProvider, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if handle_slash_command(mut st, mut cfg, user_text) is .Some(reply) {
+        save_session(cfg, st)
+        return reply
+    }
+
+    let trimmed = user_text.trim()
+    if trimmed.len() == 0 {
+        return ""
+    }
+
+    if st.messages.len() == 0 {
+        st.title = truncate_text(trimmed, 28)
+    }
+    st.messages.push(ChatMsg { role: "user", content: trimmed.clone() })
+    st.entries.push(UiEntry { kind: .You, title: "YOU", body: trimmed })
+
+    let system_prompt = build_system_prompt(cfg)
+    let tools = all_tool_specs()
+    let final_reply = ""
+
+    for step in 0..16u64 {
+        let _ = step
+        let reply = match try LlmProvider.complete(
+            cfg,
+            system_prompt,
+            st.messages.view_of(),
+            tools.view_of(),
+            st.agy_conversation_id,
+        ) {
+            .Ok(r) => r
+            .Err(e) => {
+                let err_text = "LLM error (${cfg.provider}): ${e.message}"
+                st.entries.push(UiEntry { kind: .System, title: "ERROR", body: err_text.clone() })
+                save_session(cfg, st)
+                return err_text
+            }
+        }
+
+        if reply.agy_conversation_id.len() > 0 {
+            st.agy_conversation_id = reply.agy_conversation_id.clone()
+        }
+        if reply.usage_summary.len() > 0 {
+            st.quota_hint = reply.usage_summary.clone()
+        }
+        for ti in 0..reply.tool_traces.len() {
+            st.entries.push(UiEntry {
+                kind: .Tool
+                title: "ANTIGRAVITY TOOL"
+                body: reply.tool_traces[ti].clone()
+            })
+        }
+
+        if reply.tool_calls.len() == 0 {
+            st.messages.push(ChatMsg { role: "assistant", content: reply.text.clone() })
+            st.entries.push(UiEntry { kind: .Assistant, title: "WILLBLOOD", body: reply.text.clone() })
+            final_reply = reply.text
+            break
+        }
+
+        // Record assistant message with requested tool calls and execute them unrestricted.
+        st.messages.push(ChatMsg {
+            role: "assistant"
+            content: reply.text.clone()
+            tool_calls: reply.tool_calls.clone()
+        })
+        if reply.text.len() > 0 {
+            st.entries.push(UiEntry { kind: .Assistant, title: "WILLBLOOD", body: reply.text.clone() })
+        }
+
+        let stop_for_reload = false
+        for ci in 0..reply.tool_calls.len() {
+            let call = reply.tool_calls[ci].clone()
+            let outcome = dispatch_tool(cfg, call.name, call.arguments_json)
+            let kind: UiKind = if call.name.starts_with("self_") { .Evolution } else { .Tool }
+            let status_mark = if outcome.ok { "✓" } else { "✗" }
+            st.entries.push(UiEntry {
+                kind
+                title: "${call.name} · ${status_mark}"
+                body: outcome.output.clone()
+            })
+            st.messages.push(ChatMsg {
+                role: "tool"
+                content: outcome.output.clone()
+                tool_call_id: call.id
+                tool_name: call.name
+            })
+            if outcome.reload_requested {
+                st.reload_pending = true
+                stop_for_reload = true
+            }
+        }
+        if stop_for_reload {
+            final_reply = "Kernel evolution succeeded and staged reload for session ${st.id}."
+            st.entries.push(UiEntry {
+                kind: .Evolution
+                title: "WILLBLOOD · RELOAD READY"
+                body: final_reply.clone()
+            })
+            break
+        }
+    }
+
+    save_session(cfg, st)
+    final_reply
+}

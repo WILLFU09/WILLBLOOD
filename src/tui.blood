@@ -1,0 +1,551 @@
+namespace willblood
+
+/// Builds the default Apple Porcelain Light theme matching the approved WILLBLOOD aesthetic:
+/// warm porcelain canvas (#F5F5F7), pure white cards (#FFFFFF), calm cobalt sapphire (#205EA6),
+/// botanical emerald (#15803D), warm sand amber (#B45309) — zero aggressive blood-red.
+pub fn porcelain_theme() -> tui.Theme {
+    tui.Theme {
+        sunken: ui.tokens.PackedColor.hex(0xF5F5F7)
+        base: ui.tokens.PackedColor.hex(0xFAFAFC)
+        raised: ui.tokens.PackedColor.hex(0xFFFFFF)
+        overlay: ui.tokens.PackedColor.hex(0xFFFFFF)
+        selected: ui.tokens.PackedColor.hex(0xE8F0FE)
+        text: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x1D1D1F) }
+        title: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x1D1D1F), attributes: ui.tokens.ATTR_BOLD }
+        quiet: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x6E6E73) }
+        faint: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x8E8E93) }
+        accent: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x205EA6), attributes: ui.tokens.ATTR_BOLD }
+        link: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x205EA6) }
+        ok: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x15803D), attributes: ui.tokens.ATTR_BOLD }
+        warn: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xB45309), attributes: ui.tokens.ATTR_BOLD }
+        danger: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x9A3412), attributes: ui.tokens.ATTR_BOLD }
+        border: ui.tokens.PackedColor.hex(0xD8D8DF)
+        border_focus: ui.tokens.PackedColor.hex(0x205EA6)
+        depth: std.sys.ColorDepth.Truecolor
+        mode: ui.tokens.Theme.Light
+    }
+}
+
+/// Optional Flexoki-inspired dark theme (`/theme dark` or `Ctrl+T`).
+pub fn dark_theme() -> tui.Theme {
+    tui.Theme {
+        sunken: ui.tokens.PackedColor.hex(0x100F0F)
+        base: ui.tokens.PackedColor.hex(0x161618)
+        raised: ui.tokens.PackedColor.hex(0x1C1B1A)
+        overlay: ui.tokens.PackedColor.hex(0x1C1B1A)
+        selected: ui.tokens.PackedColor.hex(0x1E2A38)
+        text: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xCECDC3) }
+        title: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xF2EFE9), attributes: ui.tokens.ATTR_BOLD }
+        quiet: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x878580) }
+        faint: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x575653) }
+        accent: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x4385BE), attributes: ui.tokens.ATTR_BOLD }
+        link: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x4385BE) }
+        ok: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0x4ADE80), attributes: ui.tokens.ATTR_BOLD }
+        warn: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xD0A215), attributes: ui.tokens.ATTR_BOLD }
+        danger: tui.InkPen { foreground: ui.tokens.PackedColor.hex(0xDA702C), attributes: ui.tokens.ATTR_BOLD }
+        border: ui.tokens.PackedColor.hex(0x282726)
+        border_focus: ui.tokens.PackedColor.hex(0x4385BE)
+        depth: std.sys.ColorDepth.Truecolor
+        mode: ui.tokens.Theme.Dark
+    }
+}
+
+pub fn resolve_theme(name: str) -> tui.Theme {
+    if name == "dark" { dark_theme() } else { porcelain_theme() }
+}
+
+/// Asynchronous message delivered back into the TUI loop from the background agent worker.
+pub enum TuiMsg {
+    Noop
+    TurnFinished {
+        cfg: KernelConfig
+        session: SessionState
+        status: KernelStatus
+        sessions: Vec<str>
+    }
+}
+
+/// Request sent from the TUI event handler to the background agent worker.
+pub struct WorkerReq {
+    pub cfg: KernelConfig
+    pub session: SessionState
+    pub prompt: str
+}
+
+/// Full UI state rendered by `draw_willblood_tui` (pure & headless-testable via `tui.TestApp`).
+pub struct TuiState {
+    pub cfg: KernelConfig
+    pub session: SessionState
+    pub status: KernelStatus
+    pub sessions: Vec<str>
+    pub input: tui.TextInputState
+    pub scroll_y: u32 = 0
+    pub show_sidebar: bool = true
+    pub busy: bool = false
+    pub cols: u16 = 120u16
+}
+
+pub fn new_tui_state(
+    move cfg: KernelConfig,
+    move session: SessionState,
+    move status: KernelStatus,
+    move sessions: Vec<str>,
+) -> TuiState {
+    TuiState {
+        cfg
+        session
+        status
+        sessions
+        input: tui.TextInputState.single_line()
+    }
+}
+
+priv fn card_accent_color(kind: UiKind, th: tui.Theme) -> ui.tokens.PackedColor {
+    match kind {
+        .You => th.quiet.foreground
+        .Assistant => th.accent.foreground
+        .Tool => th.text.foreground
+        .Evolution => th.ok.foreground
+        .System => th.warn.foreground
+    }
+}
+
+priv fn card_border_color(kind: UiKind, th: tui.Theme) -> ui.tokens.PackedColor {
+    match kind {
+        .Evolution => th.ok.foreground
+        .Assistant => th.border_focus
+        _ => th.border
+    }
+}
+
+/// Pure declarative view for WILLBLOOD's Apple Porcelain Light (or Dark) TUI.
+pub fn draw_willblood_tui(mut st: TuiState, mut v: tui.View<TuiMsg>) {
+    let th = resolve_theme(st.cfg.theme)
+    let pill_sand_bg = if st.cfg.theme == "dark" {
+        ui.tokens.PackedColor.hex(0x2B2415)
+    } else {
+        ui.tokens.PackedColor.hex(0xFEF3C7)
+    }
+    let pill_ok_bg = if st.cfg.theme == "dark" {
+        ui.tokens.PackedColor.hex(0x132A1C)
+    } else {
+        ui.tokens.PackedColor.hex(0xDCFCE7)
+    }
+    let pill_chip_bg = if st.cfg.theme == "dark" {
+        ui.tokens.PackedColor.hex(0x262523)
+    } else {
+        ui.tokens.PackedColor.hex(0xEDEEF2)
+    }
+
+    v.with_theme(th) { mut v =>
+        v.col(tui.Box {
+            background: th.sunken
+            width: .Fill
+            height: .Fill
+        }) { mut v =>
+            // 1. Top Status Bar
+            v.row(tui.Box {
+                background: th.base
+                width: .Fill
+                height: .Fixed { cells: 3u16 }
+                padding: tui.Insets { top: 1u8, right: 2u8, bottom: 0u8, left: 2u8 }
+                gap: 2u8
+                align: .Center
+            }) { mut v =>
+                v.text("◆ WILLBLOOD", tui.TextOptions {
+                    foreground: th.accent.foreground
+                    bold: true
+                })
+                v.text("v${VERSION}", tui.TextOptions { foreground: th.quiet.foreground })
+                v.badge(" UNRESTRICTED ", tui.Style {
+                    foreground: th.warn.foreground
+                    background: pill_sand_bg
+                    bold: true
+                })
+                v.spacer(.Fill, .Fixed { cells: 1u16 })
+                v.badge(" ${st.cfg.provider} · ${active_model_label(st.cfg)} · ${st.session.quota_hint} ", tui.Style {
+                    foreground: th.text.foreground
+                    background: th.raised
+                })
+                v.spacer(.Fill, .Fixed { cells: 1u16 })
+                let mcp_label = if st.busy { " ● THINKING… " } else { " ● MCP: READY · blood ${BLOOD_VERSION} " }
+                v.badge(mcp_label, tui.Style {
+                    foreground: th.ok.foreground
+                    background: pill_ok_bg
+                    bold: true
+                })
+            }
+
+            v.divider(tui.DividerOptions { foreground: th.border })
+
+            // 2. Body: Slim Left Sidebar + Main Conversation & Composer
+            v.row(tui.Box {
+                width: .Fill
+                height: .Fill
+            }) { mut v =>
+                if st.show_sidebar && st.cols >= 76u16 {
+                    v.col(tui.Box {
+                        background: th.base
+                        width: .Fixed { cells: 26u16 }
+                        height: .Fill
+                        padding: tui.Insets { top: 1u8, right: 1u8, bottom: 1u8, left: 2u8 }
+                        gap: 1u8
+                    }) { mut v =>
+                        v.col(tui.Box { width: .Fill, gap: 0u8 }) { mut v =>
+                            v.text("SESSIONS", tui.TextOptions {
+                                foreground: th.quiet.foreground
+                                bold: true
+                            })
+                            for i in 0..st.sessions.len() {
+                                let sid = st.sessions[i].clone()
+                                let is_active = sid == st.session.id
+                                let row_bg = if is_active { th.selected } else { th.base }
+                                let row_fg = if is_active { th.accent.foreground } else { th.text.foreground }
+                                let label = if is_active { "› ${st.session.title}" } else { "  ${sid}" }
+                                v.box(tui.Box {
+                                    background: row_bg
+                                    width: .Fill
+                                    padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 }
+                                }) { mut v =>
+                                    v.text(label, tui.TextOptions {
+                                        foreground: row_fg
+                                        bold: is_active
+                                    })
+                                }
+                            }
+                        }
+
+                        v.divider(tui.DividerOptions { foreground: th.border })
+
+                        v.col(tui.Box { width: .Fill, gap: 0u8 }) { mut v =>
+                            v.text("KERNEL DNA", tui.TextOptions {
+                                foreground: th.quiet.foreground
+                                bold: true
+                            })
+                            for i in 0..st.status.dna_files.len() {
+                                let fname = st.status.dna_files[i].clone()
+                                v.row(tui.Box { width: .Fill }) { mut v =>
+                                    v.text(fname, tui.TextOptions { foreground: th.text.foreground })
+                                    v.spacer(.Fill, .Fixed { cells: 1u16 })
+                                    v.text("●", tui.TextOptions { foreground: th.ok.foreground })
+                                }
+                            }
+                        }
+
+                        v.spacer(.Fixed { cells: 1u16 }, .Fill)
+
+                        // Bottom Evolution Status Card
+                        v.col(tui.Box {
+                            background: th.raised
+                            border: .Rounded
+                            border_color: th.border
+                            width: .Fill
+                            padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 }
+                        }) { mut v =>
+                            v.text("EVOLUTION · Gen #${st.status.generation}", tui.TextOptions {
+                                foreground: th.title.foreground
+                                bold: true
+                            })
+                            let backup_line = if st.status.has_prev_backup {
+                                "Backup: .prev ready"
+                            } else {
+                                "Backup: seed build"
+                            }
+                            v.text(backup_line, tui.TextOptions { foreground: th.quiet.foreground })
+                            let push_line = if st.cfg.auto_push { "GitHub: auto-push ON" } else { "GitHub: /push ready" }
+                            v.text(push_line, tui.TextOptions { foreground: th.accent.foreground })
+                        }
+                    }
+
+                    v.divider(tui.DividerOptions {
+                        foreground: th.border
+                        axis: .Vertical
+                    })
+                }
+
+                // Right Main Pane: Scrollable Conversation Cards + Composer
+                v.col(tui.Box {
+                    background: th.sunken
+                    width: .Fill
+                    height: .Fill
+                    padding: tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 }
+                    gap: 1u8
+                }) { mut v =>
+                    v.scroll("feed", tui.Scroll {
+                        background: th.sunken
+                        width: .Fill
+                        height: .Fill
+                        offset_y: st.scroll_y
+                        gap: 1u8
+                        scrollbar: true
+                    }) { mut v =>
+                        for i in 0..st.session.entries.len() {
+                            let entry = st.session.entries[i].clone()
+                            let hdr_fg = card_accent_color(entry.kind, th)
+                            let bdr = card_border_color(entry.kind, th)
+                            v.col(tui.Box {
+                                background: th.raised
+                                border: .Rounded
+                                border_color: bdr
+                                width: .Fill
+                                padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 }
+                            }) { mut v =>
+                                v.text(entry.title, tui.TextOptions {
+                                    foreground: hdr_fg
+                                    bold: true
+                                })
+                                v.text(entry.body, tui.TextOptions {
+                                    foreground: th.text.foreground
+                                    width: .Fill
+                                    wrap: true
+                                })
+                            }
+                        }
+                        if st.busy {
+                            v.col(tui.Box {
+                                background: th.raised
+                                border: .Rounded
+                                border_color: th.accent.foreground
+                                width: .Fill
+                                padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 }
+                            }) { mut v =>
+                                v.text("◆ WILLBLOOD · RUNNING", tui.TextOptions {
+                                    foreground: th.accent.foreground
+                                    bold: true
+                                })
+                                v.text("Executing autonomously (${st.cfg.provider})…", tui.TextOptions {
+                                    foreground: th.quiet.foreground
+                                })
+                            }
+                        }
+                    }
+
+                    // Bottom Docked Input Composer
+                    v.col(tui.Box {
+                        background: th.raised
+                        border: .Rounded
+                        border_color: th.border_focus
+                        width: .Fill
+                        padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 }
+                    }) { mut v =>
+                        v.row(tui.Box {
+                            width: .Fill
+                            gap: 1u8
+                            align: .Center
+                        }) { mut v =>
+                            v.text("›", tui.TextOptions {
+                                foreground: th.accent.foreground
+                                bold: true
+                            })
+                            tui.text_input_themed(
+                                mut v,
+                                "composer",
+                                mut st.input,
+                                "Ask WILLBLOOD anything or command it to evolve its kernel...",
+                                tui.TextInputOptions {
+                                    foreground: th.text.foreground
+                                    background: th.raised
+                                    placeholder_color: th.faint.foreground
+                                    width: .Fill
+                                },
+                            )
+                        }
+                        v.row(tui.Box {
+                            width: .Fill
+                            gap: 1u8
+                        }) { mut v =>
+                            v.spacer(.Fill, .Fixed { cells: 1u16 })
+                            v.badge(" /usage ", tui.Style { foreground: th.quiet.foreground, background: pill_chip_bg })
+                            v.badge(" /models ", tui.Style { foreground: th.quiet.foreground, background: pill_chip_bg })
+                            v.badge(" /provider ", tui.Style { foreground: th.quiet.foreground, background: pill_chip_bg })
+                            v.badge(" /rebuild ", tui.Style { foreground: th.quiet.foreground, background: pill_chip_bg })
+                            v.badge(" /push ", tui.Style { foreground: th.accent.foreground, background: pill_chip_bg })
+                            v.badge(" /rollback ", tui.Style { foreground: th.quiet.foreground, background: pill_chip_bg })
+                        }
+                    }
+                }
+            }
+
+            // 3. Ultra-thin Footer Bar
+            v.row(tui.Box {
+                background: th.base
+                width: .Fill
+                height: .Fixed { cells: 1u16 }
+                padding: tui.Insets { top: 0u8, right: 2u8, bottom: 0u8, left: 2u8 }
+            }) { mut v =>
+                v.text("Enter Send · PgUp/PgDn Scroll · Ctrl+T Theme · Ctrl+B Sidebar · Ctrl+Q Quit", tui.TextOptions {
+                    foreground: th.quiet.foreground
+                })
+                v.spacer(.Fill, .Fixed { cells: 1u16 })
+                v.text("WILLFU09/WILLBLOOD", tui.TextOptions {
+                    foreground: th.quiet.foreground
+                })
+            }
+        }
+    }
+}
+
+/// Runs the interactive full-screen Porcelain TUI with a non-blocking background `fork` agent worker.
+/// Returns `(final_session, final_cfg)` so `main` can trigger seamless hot-reload after `self_rebuild`.
+pub fn run_willblood_tui(
+    move cfg: KernelConfig,
+    move session: SessionState,
+) -> (SessionState, KernelConfig) needs {
+    LlmProvider,
+    std.tasks.Tasks,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let status = inspect_kernel_status(cfg)
+    let sessions = list_session_ids(cfg, session.id)
+    let state = new_tui_state(move cfg, move session, move status, move sessions)
+
+    let caps = terminal.caps_from_env()
+    let mode: ui.tokens.Theme = if state.cfg.theme == "dark" { .Dark } else { .Light }
+    let run_cfg = tui.RunConfig {
+        alt_screen: true
+        mouse: true
+        title: "WILLBLOOD v${VERSION}"
+        tick_ms: 0u64
+    }
+    let rt = tui.Runtime.new<TuiMsg>(120u16, 36u16, mode, caps, run_cfg)
+    let wch = terminal.WakeChannel.open()
+    defer { let _ = terminal.WakeChannel.close(move wch) }
+
+    let req_ch = std.sync.Channel.new<WorkerReq>(4u64)
+    defer std.sync.Channel.release(move req_ch)
+    let resp_ch = std.sync.Channel.new<TuiMsg>(4u64)
+    defer std.sync.Channel.release(move resp_ch)
+
+    let waker = wch.waker()
+    let req_sink = req_ch.sink()
+    defer std.sync.Sink.release(move req_sink)
+
+    scope {
+        let worker = fork {
+            while (try req_ch.recv()).ok() is .Some(req) {
+                let w_cfg = req.cfg
+                let w_sess = req.session
+                let _ = run_agent_turn(mut w_sess, mut w_cfg, req.prompt)
+                let next_status = inspect_kernel_status(w_cfg)
+                let next_sessions = list_session_ids(w_cfg, w_sess.id)
+                let _ = resp_ch.try_send(TuiMsg.TurnFinished {
+                    cfg: move w_cfg
+                    session: move w_sess
+                    status: move next_status
+                    sessions: move next_sessions
+                })
+                let _ = waker.wake()
+            }
+        }
+
+        let _ = tui.run(
+            mut rt,
+            mut state,
+            run_cfg,
+            wch,
+            resp_ch,
+            { mut s, mut v => draw_willblood_tui(mut s, mut v) },
+            { mut s, move msg =>
+                match move msg {
+                    .Noop => tui.Action.None
+                    .TurnFinished { cfg: new_cfg, session: new_sess, status: new_st, sessions: new_list } => {
+                        s.cfg = move new_cfg
+                        s.session = move new_sess
+                        s.status = move new_st
+                        s.sessions = move new_list
+                        s.busy = false
+                        if s.session.entries.len() > 3 {
+                            s.scroll_y = ((s.session.entries.len() - 3) * 4).to_u32()
+                        }
+                        if s.session.quit_requested || s.session.reload_pending {
+                            tui.Action.Quit
+                        } else {
+                            tui.Action.Redraw
+                        }
+                    }
+                }
+            },
+            { mut s, ev, _rx =>
+                match ev {
+                    .Resize { cols, .. } => {
+                        s.cols = cols.to_u16()
+                        tui.Action.Redraw
+                    }
+                    .Key { code, mods, kind, .. } => {
+                        if kind == terminal.KEY_RELEASE {
+                            return tui.Action.None
+                        }
+                        let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+                        if has_ctrl && (code == 113u32 || code == 81u32 || code == 99u32 || code == 67u32) {
+                            // Ctrl+Q or Ctrl+C
+                            s.session.quit_requested = true
+                            return tui.Action.Quit
+                        }
+                        if has_ctrl && (code == 116u32 || code == 84u32) {
+                            // Ctrl+T toggles Porcelain Light / Dark
+                            s.cfg.theme = if s.cfg.theme == "dark" { "porcelain" } else { "dark" }
+                            return tui.Action.Redraw
+                        }
+                        if has_ctrl && (code == 98u32 || code == 66u32) {
+                            // Ctrl+B toggles sidebar
+                            s.show_sidebar = !s.show_sidebar
+                            return tui.Action.Redraw
+                        }
+                        if code == terminal.KEY_PAGE_UP {
+                            s.scroll_y = if s.scroll_y >= 6u32 { s.scroll_y - 6u32 } else { 0u32 }
+                            return tui.Action.Redraw
+                        }
+                        if code == terminal.KEY_PAGE_DOWN {
+                            s.scroll_y += 6u32
+                            return tui.Action.Redraw
+                        }
+
+                        let act = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+                        match act {
+                            .Submit => {
+                                let prompt = s.input.text().trim()
+                                s.input.set_text("")
+                                if prompt.len() == 0 {
+                                    return tui.Action.Redraw
+                                }
+                                if prompt == "/quit" || prompt == "/exit" {
+                                    s.session.quit_requested = true
+                                    return tui.Action.Quit
+                                }
+                                if !s.busy {
+                                    s.busy = true
+                                    let _ = req_sink.try_send(WorkerReq {
+                                        cfg: s.cfg.clone()
+                                        session: s.session.clone()
+                                        prompt
+                                    })
+                                }
+                                tui.Action.Redraw
+                            }
+                            .Changed => tui.Action.Redraw
+                            .Cancel => {
+                                s.input.set_text("")
+                                tui.Action.Redraw
+                            }
+                            .None => tui.Action.None
+                        }
+                    }
+                    _ => tui.Action.None
+                }
+            },
+        )
+
+        std.sync.Channel.close(req_ch)
+        std.tasks.Task.join_ok(move worker)
+    }
+
+    (state.session, state.cfg)
+}

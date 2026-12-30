@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "kernel": {
+      "command": "sh",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/willblood-mcp.sh"
+      ],
+      "env": {
+        "WILLBLOOD_PLUGIN_ROOT": "${PLUGIN_ROOT}",
+        "WILLBLOOD_PLUGIN_DATA": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

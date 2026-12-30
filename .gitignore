@@ -1,0 +1,23 @@
+# Local build outputs & backups
+bin/
+*.prev
+*.next
+
+# Local runtime state & secrets
+.willblood/
+willblood.toml
+.env
+.env.local
+EVOLUTION.log
+
+# Blood compiler local artifacts
+.blood/
+*.o
+*.ll
+*.profdata
+*.profraw
+
+# OS & editors
+.DS_Store
+.vscode/
+.idea/

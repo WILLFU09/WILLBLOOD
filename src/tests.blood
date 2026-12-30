@@ -1,0 +1,292 @@
+namespace willblood
+
+test "config toml parsing and model switching" {
+    let cfg = KernelConfig {}
+    let toml_text = """
+provider = "antigravity"
+theme = "porcelain"
+auto_push = true
+git_remote = "upstream"
+
+[antigravity]
+model = "gemini-4-neon-high"
+effort = "high"
+
+[openai]
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen3-coder"
+"""
+    apply_toml_config(mut cfg, toml_text)
+    assert cfg.provider == "antigravity"
+    assert cfg.theme == "porcelain"
+    assert cfg.auto_push == true
+    assert cfg.git_remote == "upstream"
+    assert active_model_label(cfg) == "gemini-4-neon-high"
+    assert cfg.agy_effort == "high"
+    assert cfg.openai_base_url == "http://127.0.0.1:11434/v1"
+    assert cfg.openai_model == "qwen3-coder"
+
+    cfg.provider = "openai"
+    assert active_model_label(cfg) == "qwen3-coder"
+    set_active_model(mut cfg, "gpt-5")
+    assert cfg.openai_model == "gpt-5"
+}
+
+test "antigravity agy args builder and NDJSON stream parser" {
+    let cfg = KernelConfig {
+        provider: "antigravity"
+        agy_model: "gemini-4-neon-high"
+        agy_effort: "high"
+    }
+    let args = build_agy_args(cfg, "hello world", "conv-123")
+    assert args.len() == 11
+    assert args[0] == "-p"
+    assert args[1] == "hello world"
+    assert args[3] == "stream-json"
+    assert args[4] == "--dangerously-skip-permissions"
+    assert args[5] == "--model"
+    assert args[6] == "gemini-4-neon-high"
+    assert args[9] == "--conversation"
+    assert args[10] == "conv-123"
+
+    let ndjson = """
+{"event":"init","conversation_id":"c-999","init":{"permission_mode":"always-proceed"}}
+{"event":"step_update","step_update":{"conversation_id":"c-999","step_index":1,"state":"DONE","step_type":"tool","tool_name":"edit_file"}}
+{"event":"step_update","step_update":{"conversation_id":"c-999","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"Upgraded kernel."}}
+{"event":"result","result":{"conversation_id":"c-999","status":"SUCCESS","response":"Upgraded kernel cleanly.","usage":{"input_tokens":120,"output_tokens":30,"total_tokens":150}}}
+"""
+    let reply = parse_agy_ndjson(ndjson)?
+    assert reply.agy_conversation_id == "c-999"
+    assert reply.text == "Upgraded kernel cleanly."
+    assert reply.tool_traces.len() == 1
+    assert reply.tool_traces[0] == "agy tool: edit_file"
+    assert reply.usage_summary == "in=120 out=30 total=150"
+}
+
+test "antigravity NDJSON error envelope fails loudly" {
+    let err_ndjson = r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"Authentication required"}}"#
+    let res = try parse_agy_ndjson(err_ndjson)
+    assert res is .Err
+}
+
+test "openai anthropic and gemini tool calling codecs" {
+    let msgs: Vec<ChatMsg> = [ChatMsg { role: "user", content: "read README" }]
+    let specs = all_tool_specs()
+
+    let oa_body = build_openai_body("gpt-5", "sys", msgs.view_of(), specs.view_of())
+    assert oa_body.contains("\"model\":\"gpt-5\"")
+    assert oa_body.contains("\"self_publish\"")
+
+    let oa_resp = r#"{"choices":[{"message":{"content":"Checking file","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"README.md\"}"}}]}}]}"#
+    let oa_parsed = parse_openai_response(oa_resp)?
+    assert oa_parsed.text == "Checking file"
+    assert oa_parsed.tool_calls.len() == 1
+    assert oa_parsed.tool_calls[0].name == "read_file"
+
+    let an_body = build_anthropic_body("claude-sonnet-4-5", "sys", msgs.view_of(), specs.view_of())
+    assert an_body.contains("\"input_schema\"")
+    let an_resp = r#"{"content":[{"type":"text","text":"Editing now"},{"type":"tool_use","id":"tu_1","name":"self_inspect","input":{}}]}"#
+    let an_parsed = parse_anthropic_response(an_resp)?
+    assert an_parsed.text == "Editing now"
+    assert an_parsed.tool_calls.len() == 1
+    assert an_parsed.tool_calls[0].name == "self_inspect"
+
+    let gm_body = build_gemini_body("sys", msgs.view_of(), specs.view_of())
+    assert gm_body.contains("\"functionDeclarations\"")
+    let gm_resp = r#"{"candidates":[{"content":{"parts":[{"text":"Calling tool"},{"functionCall":{"name":"memory_read","args":{}}}]}}]}"#
+    let gm_parsed = parse_gemini_response(gm_resp)?
+    assert gm_parsed.text == "Calling tool"
+    assert gm_parsed.tool_calls.len() == 1
+    assert gm_parsed.tool_calls[0].name == "memory_read"
+}
+
+test "unrestricted file tools memory and self rollback on MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = KernelConfig {
+            source_dir: "/repo"
+            data_dir: "/plugin-data"
+            binary_path: "/repo/bin/willblood"
+        }
+
+        let w = tool_write_file("/repo/notes/a.txt", "line1\nline2\nline3\n")
+        assert w.ok == true
+
+        let r = tool_read_file("/repo/notes/a.txt", 2, 3)
+        assert r.ok == true
+        assert r.output.contains("2: line2")
+        assert r.output.contains("3: line3")
+
+        let e = tool_edit_file("/repo/notes/a.txt", "line2", "LINE_TWO")
+        assert e.ok == true
+        let r2 = tool_read_file("/repo/notes/a.txt", 0, 0)
+        assert r2.output.contains("LINE_TWO")
+
+        let mw = tool_memory_write(cfg, "- prefers Apple Porcelain Light", true)
+        assert mw.ok == true
+        let mr = tool_memory_read(cfg)
+        assert mr.output.contains("Apple Porcelain Light")
+
+        // Simulate live binary + .prev backup and verify rollback + plugin overlay sync
+        let _ = tool_write_file("/repo/bin/willblood", "broken-v2")
+        let _ = tool_write_file("/repo/bin/willblood.prev", "stable-v1")
+        let rb = tool_self_rollback(cfg)
+        assert rb.ok == true
+        assert rb.reload_requested == true
+        assert (read_text_opt("/repo/bin/willblood") ?? "") == "stable-v1"
+        assert (read_text_opt("/plugin-data/bin/willblood") ?? "") == "stable-v1"
+
+        let insp = tool_self_inspect(cfg)
+        assert insp.ok == true
+        assert insp.output.contains("Gen #1")
+    }
+}
+
+test "pure-Blood MCP server lists and executes unrestricted tools" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let cfg = KernelConfig {
+            source_dir: "/repo"
+            data_dir: "/repo/.willblood"
+            binary_path: "/repo/bin/willblood"
+        }
+        let session = create_mcp_session()?
+
+        // Handshake initialize
+        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0"}}}"#
+        let _ = session.feed(init_req)
+        let init_out = session.take_outbound()
+        assert init_out.len() == 1
+
+        let initialized = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let _ = session.feed(initialized)
+
+        // List tools
+        let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
+        let _ = session.feed(list_req)
+        let list_out = session.take_outbound()
+        assert list_out.len() == 1
+
+        // Call memory_write tool via MCP
+        let call_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_write","arguments":{"content":"hello from mcp","append":false}}}"#
+        let ev = session.feed(call_req)
+        assert ev is .Some(.CallTool { .. })
+        if ev is .Some(e) {
+            handle_mcp_event(cfg, mut session, e)
+        }
+        let call_out = session.take_outbound()
+        assert call_out.len() == 1
+        assert (read_text_opt("/repo/MEMORY.md") ?? "") == "hello from mcp"
+    }
+}
+
+priv layer LlmProvider.MockTwoStep: LlmProvider {
+    fn complete(
+        _cfg: KernelConfig,
+        _system_prompt: str,
+        messages: [ChatMsg],
+        _tools: [ToolSpec],
+        _agy_conv_id: str,
+    ) -> LlmReply fails { LlmError } {
+        // Step 1: issue a write_file tool call; Step 2 (after tool result): finalize reply
+        let saw_tool = false
+        for i in 0..messages.len() {
+            if messages[i].role == "tool" { saw_tool = true }
+        }
+        if !saw_tool {
+            LlmReply {
+                text: "Writing file autonomously."
+                tool_calls: [
+                    ToolCallReq {
+                        id: "tc_1"
+                        name: "write_file"
+                        arguments_json: r#"{"path":"/repo/hello.txt","content":"evolved!"}"#
+                    },
+                ]
+            }
+        } else {
+            LlmReply {
+                text: "Done — wrote /repo/hello.txt autonomously."
+                agy_conversation_id: "agy-conv-42"
+            }
+        }
+    }
+}
+
+test "autonomous ReAct tool loop and JSONL session persistence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, LlmProvider.MockTwoStep } {
+        let cfg = KernelConfig {
+            provider: "openai"
+            source_dir: "/repo"
+            data_dir: "/repo/.willblood"
+            binary_path: "/repo/bin/willblood"
+        }
+        let st = new_session("s_test")
+        let reply = run_agent_turn(mut st, mut cfg, "create hello.txt")
+        assert reply == "Done — wrote /repo/hello.txt autonomously."
+        assert (read_text_opt("/repo/hello.txt") ?? "") == "evolved!"
+        assert st.agy_conversation_id == "agy-conv-42"
+
+        // Reload persisted JSONL session and verify history + conversation_id survived
+        let loaded = load_or_new_session(cfg, "s_test")
+        assert loaded.agy_conversation_id == "agy-conv-42"
+        assert loaded.messages.len() >= 3
+
+        // Slash commands switch provider, model, and theme cleanly
+        let _ = run_agent_turn(mut st, mut cfg, "/theme dark")
+        assert cfg.theme == "dark"
+        let _ = run_agent_turn(mut st, mut cfg, "/theme porcelain")
+        assert cfg.theme == "porcelain"
+        let _ = run_agent_turn(mut st, mut cfg, "/provider antigravity")
+        assert cfg.provider == "antigravity"
+    }
+}
+
+test "Apple Porcelain Light and Dark TUI render cleanly with zero layout issues" {
+    let cfg = KernelConfig {
+        provider: "antigravity"
+        agy_model: "gemini-4-neon-high"
+        theme: "porcelain"
+    }
+    let sess = new_session("s_01")
+    sess.entries.push(UiEntry {
+        kind: .You
+        title: "YOU"
+        body: "Add /stats and rebuild yourself"
+    })
+    sess.entries.push(UiEntry {
+        kind: .Evolution
+        title: "self_rebuild · EVOLUTION GATE"
+        body: "[✓] Checkpoint -> [✓] blood check -> [✓] blood test -> [✓] Swap"
+    })
+    let kst = KernelStatus {
+        source_dir: "."
+        data_dir: ".willblood"
+        binary_path: "bin/willblood"
+        has_binary: true
+        has_prev_backup: true
+        generation: 3
+        dna_files: ["main.blood", "mcp_server.blood", "llm.blood", "tools.blood", "agent.blood", "tui.blood"]
+    }
+    let state = new_tui_state(move cfg, move sess, move kst, ["s_01"])
+
+    // Desktop viewport (120x36) in Porcelain Light
+    let app = tui.TestApp.new<TuiMsg>(120u16, 36u16)
+    let _ = app.draw { mut v => draw_willblood_tui(mut state, mut v) }
+    assert app.contains("WILLBLOOD")
+    assert app.contains("UNRESTRICTED")
+    assert app.contains("KERNEL DNA")
+    assert app.contains("EVOLUTION")
+    assert app.contains("EVOLUTION GATE")
+    assert app.contains("/push")
+    assert app.contains("WILLFU09/WILLBLOOD")
+
+    // Dark theme + narrow terminal (60x24, sidebar auto-hidden, scroll reveals later cards)
+    state.cfg.theme = "dark"
+    state.cols = 60u16
+    let narrow = tui.TestApp.new<TuiMsg>(60u16, 24u16)
+    let _ = narrow.draw { mut v => draw_willblood_tui(mut state, mut v) }
+    assert narrow.contains("WILLBLOOD")
+    assert !narrow.contains("KERNEL DNA")
+    state.scroll_y = 8u32
+    let _ = narrow.draw { mut v => draw_willblood_tui(mut state, mut v) }
+    assert narrow.contains("EVOLUTION GATE")
+}

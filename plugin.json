@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "willblood",
+  "displayName": "WILLBLOOD",
+  "version": "0.1.0",
+  "description": "Minimal self-evolving personal AI agent kernel written in Blood — unrestricted local tools, live self-rebuild gate, and standalone Porcelain TUI/CLI.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Inspect WILLBLOOD's kernel DNA and summarize how it can evolve itself",
+    "Read my MEMORY.md and add a new personal preference",
+    "Add a new Blood tool to WILLBLOOD, run blood check and blood test, and self-rebuild"
+  ],
+  "author": {
+    "name": "WILLFU09",
+    "url": "https://github.com/WILLFU09"
+  },
+  "homepage": "https://github.com/WILLFU09/WILLBLOOD",
+  "repository": "https://github.com/WILLFU09/WILLBLOOD",
+  "license": "MIT",
+  "keywords": [
+    "blood",
+    "self-evolving",
+    "personal-agent",
+    "mcp",
+    "tui"
+  ]
+}

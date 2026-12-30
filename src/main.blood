@@ -1,0 +1,215 @@
+namespace willblood
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(s)) is .Err(e) {
+        if !(e.kind is std.sys.IoKind.BrokenPipe) {
+            std.sys.Stdio.eprintln("stdout write error: ${e}")
+        }
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let text = """
+WILLBLOOD v${VERSION} — Self-Evolving Personal AI Agent Kernel (Blood ${BLOOD_VERSION})
+Mode: UNRESTRICTED · Dual-Mode (Antigravity Plugin MCP + Standalone Porcelain TUI/CLI)
+
+Usage:
+  willblood                          Launch Apple Porcelain Light TUI (default)
+  willblood tui [--session ID]       Launch TUI resuming a saved session
+  willblood mcp                      Run pure-Blood stdio MCP server (for Antigravity Plugin)
+  willblood ask <prompt...>          Run one autonomous turn via CLI
+  willblood inspect                  Inspect WILLBLOOD Kernel DNA & evolution status
+  willblood rebuild [--push] [note]  Run compile/test gate and swap kernel binary
+  willblood publish [note]           Rebuild via gate AND git commit + push to GitHub
+  willblood sync                     Pull latest upgrades from GitHub and rebuild kernel
+  willblood rollback                 Restore previous kernel binary from willblood.prev
+  willblood usage                    Check live Antigravity quota (`agy usage --json`)
+  willblood --version | --help       Show version or help
+
+Environment overrides:
+  WILLBLOOD_PROVIDER=antigravity|openai|anthropic|gemini
+  WILLBLOOD_MODEL=<slug>   WILLBLOOD_THEME=porcelain|dark
+  WILLBLOOD_AUTO_PUSH=1    WILLBLOOD_SOURCE_DIR=<path>
+"""
+    write_stdout(text)
+}
+
+priv fn join_args(args: [str], from: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in from..args.len() {
+        if i > from { buf.push_byte(' ') }
+        buf.push_str(args[i])
+    }
+    (try buf.to_str()).ok() ?? ""
+}
+
+priv fn parse_session_arg(args: [str]) -> str {
+    for i in 0..args.len() {
+        if args[i] == "--session" && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    "s_01"
+}
+
+priv fn parse_theme_arg(args: [str]) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == "--theme" && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn collect_reason(args: [str], from: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = from
+    while i < args.len() {
+        if args[i] == "--push" {
+            i += 1
+            continue
+        }
+        if args[i] == "--reason" && i + 1 < args.len() {
+            if buf.len() > 0 { buf.push_byte(' ') }
+            buf.push_str(args[i + 1])
+            i += 2
+            continue
+        }
+        if buf.len() > 0 { buf.push_byte(' ') }
+        buf.push_str(args[i])
+        i += 1
+    }
+    (try buf.to_str()).ok() ?? ""
+}
+
+priv fn run_cli_main() needs {
+    LlmProvider,
+    std.tasks.Tasks,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let args = std.os.args()
+    let cfg = load_config()
+    if parse_theme_arg(args.view_of()) is .Some(t) {
+        cfg.theme = t
+    }
+
+    let sub = if args.len() > 0 { args[0].clone() } else { "tui" }
+
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        print_usage()
+        return
+    }
+    if sub == "--version" || sub == "-V" || sub == "version" {
+        write_stdout("willblood ${VERSION} (blood ${BLOOD_VERSION})\n")
+        return
+    }
+    if sub == "mcp" {
+        run_mcp_stdio(cfg)
+        return
+    }
+    if sub == "inspect" {
+        let res = tool_self_inspect(cfg)
+        write_stdout("${res.output}\n")
+        return
+    }
+    if sub == "usage" {
+        let out = fetch_agy_usage(cfg)
+        write_stdout("${out}\n")
+        return
+    }
+    if sub == "rebuild" {
+        let push = has_flag(args.view_of(), "--push")
+        let reason = collect_reason(args.view_of(), 1)
+        let res = tool_self_rebuild_with_push(cfg, reason, push)
+        write_stdout("${res.output}\n")
+        if !res.ok { std.sys.Process.exit(1u8) }
+        return
+    }
+    if sub == "publish" {
+        let reason = collect_reason(args.view_of(), 1)
+        let res = tool_self_publish(cfg, reason)
+        write_stdout("${res.output}\n")
+        if !res.ok { std.sys.Process.exit(1u8) }
+        return
+    }
+    if sub == "sync" {
+        let res = tool_self_sync(cfg)
+        write_stdout("${res.output}\n")
+        if !res.ok { std.sys.Process.exit(1u8) }
+        return
+    }
+    if sub == "rollback" {
+        let res = tool_self_rollback(cfg)
+        write_stdout("${res.output}\n")
+        if !res.ok { std.sys.Process.exit(1u8) }
+        return
+    }
+    if sub == "ask" {
+        let session_id = parse_session_arg(args.view_of())
+        let prompt = join_args(args.view_of(), 1)
+        if prompt.trim().len() == 0 {
+            std.sys.Stdio.eprintln("usage: willblood ask <prompt>")
+            std.sys.Process.exit(2u8)
+            return
+        }
+        let st = load_or_new_session(cfg, session_id)
+        let reply = run_agent_turn(mut st, mut cfg, prompt)
+        write_stdout("${reply}\n")
+        return
+    }
+
+    // Default: Apple Porcelain Light full-screen TUI with seamless hot-reload after self_rebuild
+    let session_id = parse_session_arg(args.view_of())
+    let st = load_or_new_session(cfg, session_id)
+    let (final_st, final_cfg) = run_willblood_tui(move cfg, move st)
+    if final_st.reload_pending {
+        let next_bin = final_cfg.binary_path.clone()
+        if (try std.sys.Fs.exists(next_bin)).ok() ?? false {
+            let cmd = std.sys.command(next_bin)
+            cmd.args = ["tui", "--session", final_st.id.clone(), "--theme", final_cfg.theme.clone()]
+            cmd.stdout = std.sys.Stream.Inherit
+            cmd.stderr = std.sys.Stream.Inherit
+            if (try std.sys.Process.run_status(cmd)) is .Err(e) {
+                std.sys.Stdio.eprintln("hot-reload launch failed: ${e}")
+            }
+        }
+    }
+}
+
+pub fn main() {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        std.tasks.PoolTasks,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        tls.openssl.Sys,
+        tls.openssl.Live,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }),
+        LlmProvider.Live,
+    } {
+        run_cli_main()
+    }
+}

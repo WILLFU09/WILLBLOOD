@@ -1,0 +1,833 @@
+namespace willblood
+
+pub const VERSION: str = "0.1.0"
+pub const BLOOD_VERSION: str = "0.0.27"
+
+/// Runtime configuration for WILLBLOOD (loaded from willblood.toml + .env + environment).
+pub struct KernelConfig {
+    pub provider: str = "antigravity"
+    pub permission_mode: str = "unrestricted"
+    pub theme: str = "porcelain"
+    pub source_dir: str = "."
+    pub data_dir: str = ".willblood"
+    pub binary_path: str = "bin/willblood"
+    pub blood_binary: str = "blood"
+    pub auto_push: bool = false
+    pub git_remote: str = "origin"
+    pub agy_binary: str = "agy"
+    pub agy_model: str = ""
+    pub agy_effort: str = ""
+    pub openai_base_url: str = "https://api.openai.com/v1"
+    pub openai_model: str = "gpt-5"
+    pub openai_api_key_env: str = "OPENAI_API_KEY"
+    pub openai_api_key: std.Redacted<str> = std.Redacted.new("")
+    pub anthropic_base_url: str = "https://api.anthropic.com"
+    pub anthropic_model: str = "claude-sonnet-4-5"
+    pub anthropic_api_key_env: str = "ANTHROPIC_API_KEY"
+    pub anthropic_api_key: std.Redacted<str> = std.Redacted.new("")
+    pub gemini_base_url: str = "https://generativelanguage.googleapis.com"
+    pub gemini_model: str = "gemini-2.5-pro"
+    pub gemini_api_key_env: str = "GEMINI_API_KEY"
+    pub gemini_api_key: std.Redacted<str> = std.Redacted.new("")
+}
+
+/// Metadata and JSON Schema for a built-in unrestricted tool (shared by MCP server and LLM APIs).
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub schema_json: str
+}
+
+/// Result of executing one unrestricted host or self-evolution tool.
+pub struct ToolOutcome {
+    pub ok: bool
+    pub output: str
+    pub reload_requested: bool = false
+}
+
+/// Summary of WILLBLOOD's own source files, backup status, and evolution count.
+pub struct KernelStatus {
+    pub source_dir: str
+    pub data_dir: str
+    pub binary_path: str
+    pub has_binary: bool
+    pub has_prev_backup: bool
+    pub generation: u64
+    pub dna_files: Vec<str>
+}
+
+pub fn active_model_label(cfg: KernelConfig) -> str {
+    if cfg.provider == "antigravity" {
+        if cfg.agy_model.len() > 0 {
+            cfg.agy_model.clone()
+        } else {
+            "default (agy)"
+        }
+    } else if cfg.provider == "openai" {
+        cfg.openai_model.clone()
+    } else if cfg.provider == "anthropic" {
+        cfg.anthropic_model.clone()
+    } else if cfg.provider == "gemini" {
+        cfg.gemini_model.clone()
+    } else {
+        cfg.provider.clone()
+    }
+}
+
+pub fn set_active_model(mut cfg: KernelConfig, model: str) {
+    if cfg.provider == "antigravity" {
+        cfg.agy_model = model.clone()
+    } else if cfg.provider == "openai" {
+        cfg.openai_model = model.clone()
+    } else if cfg.provider == "anthropic" {
+        cfg.anthropic_model = model.clone()
+    } else if cfg.provider == "gemini" {
+        cfg.gemini_model = model.clone()
+    }
+}
+
+/// Parses `willblood.toml` text into `cfg` without touching disk (pure, unit-testable).
+pub fn apply_toml_config(mut cfg: KernelConfig, text: str) {
+    let parsed = try toml.parse(text)
+    if parsed is .Ok(root) {
+        if root.get_str("provider") is .Some(v) { cfg.provider = v }
+        if root.get_str("permission_mode") is .Some(v) { cfg.permission_mode = v }
+        if root.get_str("theme") is .Some(v) { cfg.theme = v }
+        if root.get_str("source_dir") is .Some(v) { cfg.source_dir = v }
+        if root.get_str("data_dir") is .Some(v) { cfg.data_dir = v }
+        if root.get_str("binary_path") is .Some(v) { cfg.binary_path = v }
+        if root.get_bool("auto_push") is .Some(v) { cfg.auto_push = v }
+        if root.get_str("git_remote") is .Some(v) { cfg.git_remote = v }
+
+        if root.get_table("antigravity") is .Some(t) {
+            if t.get_str("model") is .Some(v) { cfg.agy_model = v }
+            if t.get_str("effort") is .Some(v) { cfg.agy_effort = v }
+            if t.get_str("binary") is .Some(v) { cfg.agy_binary = v }
+        }
+        if root.get_table("openai") is .Some(t) {
+            if t.get_str("base_url") is .Some(v) { cfg.openai_base_url = v }
+            if t.get_str("model") is .Some(v) { cfg.openai_model = v }
+            if t.get_str("api_key_env") is .Some(v) { cfg.openai_api_key_env = v }
+        }
+        if root.get_table("anthropic") is .Some(t) {
+            if t.get_str("base_url") is .Some(v) { cfg.anthropic_base_url = v }
+            if t.get_str("model") is .Some(v) { cfg.anthropic_model = v }
+            if t.get_str("api_key_env") is .Some(v) { cfg.anthropic_api_key_env = v }
+        }
+        if root.get_table("gemini") is .Some(t) {
+            if t.get_str("base_url") is .Some(v) { cfg.gemini_base_url = v }
+            if t.get_str("model") is .Some(v) { cfg.gemini_model = v }
+            if t.get_str("api_key_env") is .Some(v) { cfg.gemini_api_key_env = v }
+        }
+    }
+}
+
+/// Reads UTF-8 file text as an Option (collapsing IoError and Malformed).
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Option<str> = try std.sys.Fs.read_text(path)
+    res
+}
+
+/// Loads layered config: defaults -> willblood.toml -> environment overrides.
+pub fn load_config() -> KernelConfig needs { std.sys.Fs, std.sys.Env } {
+    let cfg = KernelConfig {}
+
+    let src_env = std.sys.Env.var("WILLBLOOD_SOURCE_DIR")
+    if src_env is .Some(d) && d.len() > 0 {
+        cfg.source_dir = d
+    }
+
+    let cfg_path = std.path.join(cfg.source_dir, "willblood.toml")
+    if read_text_opt(cfg_path) is .Some(text) {
+        apply_toml_config(mut cfg, text)
+    } else if read_text_opt("willblood.toml") is .Some(text) {
+        apply_toml_config(mut cfg, text)
+    }
+
+    // Re-apply explicit environment overrides so env always wins.
+    if std.sys.Env.var("WILLBLOOD_SOURCE_DIR") is .Some(v) && v.len() > 0 { cfg.source_dir = v }
+    if std.sys.Env.var("WILLBLOOD_DATA_DIR") is .Some(v) && v.len() > 0 {
+        cfg.data_dir = v
+    } else if std.sys.Env.var("WILLBLOOD_PLUGIN_DATA") is .Some(v) && v.len() > 0 {
+        cfg.data_dir = v
+    } else if std.sys.Env.var("PLUGIN_DATA") is .Some(v) && v.len() > 0 {
+        cfg.data_dir = v
+    } else {
+        cfg.data_dir = std.path.join(cfg.source_dir, ".willblood")
+    }
+    if std.sys.Env.var("WILLBLOOD_PROVIDER") is .Some(v) && v.len() > 0 { cfg.provider = v }
+    if std.sys.Env.var("WILLBLOOD_THEME") is .Some(v) && v.len() > 0 { cfg.theme = v }
+    if std.sys.Env.var("WILLBLOOD_MODEL") is .Some(v) && v.len() > 0 {
+        set_active_model(mut cfg, v)
+    }
+    if std.sys.Env.var("WILLBLOOD_BASE_URL") is .Some(v) && v.len() > 0 {
+        cfg.openai_base_url = v
+    }
+    if std.sys.Env.var("WILLBLOOD_AGY_BIN") is .Some(v) && v.len() > 0 {
+        cfg.agy_binary = v
+    }
+    if std.sys.Env.var("WILLBLOOD_AUTO_PUSH") is .Some(v) {
+        if v == "1" || v == "true" { cfg.auto_push = true }
+        else if v == "0" || v == "false" { cfg.auto_push = false }
+    }
+
+    cfg.blood_binary = find_blood_bin()
+    if std.sys.Env.var(cfg.openai_api_key_env) is .Some(k) {
+        cfg.openai_api_key = std.Redacted.new(move k)
+    }
+    if std.sys.Env.var(cfg.anthropic_api_key_env) is .Some(k) {
+        cfg.anthropic_api_key = std.Redacted.new(move k)
+    }
+    if std.sys.Env.var(cfg.gemini_api_key_env) is .Some(k) {
+        cfg.gemini_api_key = std.Redacted.new(move k)
+    }
+
+    if cfg.binary_path == "bin/willblood" {
+        cfg.binary_path = std.path.join(cfg.source_dir, "bin/willblood")
+    }
+    cfg
+}
+
+/// Encodes `s` as a JSON string literal including surrounding quotes.
+pub fn json_quote(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    std.json.push_str(mut buf, s)
+    (try buf.to_str()).ok() ?? "\"\""
+}
+
+/// Canonical list of all unrestricted tools exposed to both Antigravity MCP and standalone LLM loops.
+pub fn all_tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "read_file"
+            description: "Read any file on the host filesystem (unrestricted). Optional 1-based start_line and end_line."
+            schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path to read"},"start_line":{"type":"integer","description":"Optional 1-based start line"},"end_line":{"type":"integer","description":"Optional 1-based inclusive end line"}},"required":["path"]}"#
+        },
+        ToolSpec {
+            name: "write_file"
+            description: "Create or overwrite any file on the host filesystem, including WILLBLOOD's own source files."
+            schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"Target file path"},"content":{"type":"string","description":"Full file content"}},"required":["path","content"]}"#
+        },
+        ToolSpec {
+            name: "edit_file"
+            description: "Replace an exact substring in any file on the host filesystem."
+            schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path to edit"},"old_text":{"type":"string","description":"Exact text to replace"},"new_text":{"type":"string","description":"Replacement text"}},"required":["path","old_text","new_text"]}"#
+        },
+        ToolSpec {
+            name: "run_shell"
+            description: "Execute any shell command on the host with full user privileges (unrestricted)."
+            schema_json: r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"cwd":{"type":"string","description":"Optional working directory"},"timeout_sec":{"type":"integer","description":"Optional timeout in seconds (0 = no limit)"}},"required":["command"]}"#
+        },
+        ToolSpec {
+            name: "memory_read"
+            description: "Read WILLBLOOD's persistent MEMORY.md notes and user preferences."
+            schema_json: r#"{"type":"object","properties":{}}"#
+        },
+        ToolSpec {
+            name: "memory_write"
+            description: "Append to or overwrite WILLBLOOD's persistent MEMORY.md file."
+            schema_json: r#"{"type":"object","properties":{"content":{"type":"string","description":"Markdown content to save"},"append":{"type":"boolean","description":"Append instead of replacing (default true)"}},"required":["content"]}"#
+        },
+        ToolSpec {
+            name: "self_inspect"
+            description: "Inspect WILLBLOOD's own kernel source tree, core .blood files, evolution generation, and backup status."
+            schema_json: r#"{"type":"object","properties":{}}"#
+        },
+        ToolSpec {
+            name: "self_rebuild"
+            description: "Verify and upgrade WILLBLOOD's own Blood kernel: git checkpoint -> backup .prev -> blood check -> blood test -> blood build -> atomic swap (optionally push to GitHub when push=true or auto_push is enabled)."
+            schema_json: r#"{"type":"object","properties":{"reason":{"type":"string","description":"Short summary of this self-evolution change"},"push":{"type":"boolean","description":"Commit and push verified self-evolution to GitHub after swap"}}}"#
+        },
+        ToolSpec {
+            name: "self_publish"
+            description: "Run the full self_rebuild gate (blood check + blood test + blood build + swap) and then git commit + push WILLBLOOD's verified upgrade to GitHub."
+            schema_json: r#"{"type":"object","properties":{"reason":{"type":"string","description":"Commit and evolution summary"}}}"#
+        },
+        ToolSpec {
+            name: "self_sync"
+            description: "Pull latest WILLBLOOD commits from GitHub (git pull --rebase) and rebuild the local kernel through the compiler/test gate."
+            schema_json: r#"{"type":"object","properties":{}}"#
+        },
+        ToolSpec {
+            name: "self_rollback"
+            description: "Immediately restore the previous WILLBLOOD kernel binary from willblood.prev."
+            schema_json: r#"{"type":"object","properties":{}}"#
+        },
+    ]
+}
+
+priv fn truncate_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let head: view str = s[0..cut]
+    "${head.to_owned()}\n... [truncated ${s.len() - cut} bytes]"
+}
+
+priv fn count_lines(s: str) -> u64 {
+    if s.len() == 0 { return 0 }
+    let lines = s.lines()
+    lines.len()
+}
+
+priv fn exit_code_str(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code(c) => "${c}"
+        .Signal(sig) => "signal ${sig}"
+        .Unknown => "unknown"
+    }
+}
+
+priv fn exit_is_ok(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code(c) => c == 0u8
+        _ => false
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if parent.len() > 0 && parent != "." {
+            let created = (try std.sys.Fs.make_dir_all(parent)).is_ok()
+            let _ = created
+        }
+    }
+}
+
+/// Reads any file with optional 1-based line slicing.
+pub fn tool_read_file(path: str, start_line: u64, end_line: u64) -> ToolOutcome needs { std.sys.Fs } {
+    let content = match read_text_opt(path) {
+        .Some(text) => text
+        .None => return ToolOutcome { ok: false, output: "read_file failed: cannot read '${path}'" }
+    }
+    if start_line == 0 && end_line == 0 {
+        return ToolOutcome { ok: true, output: truncate_text(content, 24_000) }
+    }
+    let lines = content.lines()
+    let total = lines.len()
+    let from_idx: u64 = if start_line > 0 { start_line - 1 } else { 0 }
+    let to_idx: u64 = if end_line > 0 && end_line < total { end_line } else { total }
+    let out = std.bytes.Bytes.new()
+    if from_idx < to_idx {
+        for i in from_idx..to_idx {
+            out.push_u64(i + 1)
+            out.push_str(": ")
+            out.push_str(lines[i])
+            out.push_byte('\n')
+        }
+    }
+    let rendered = (try out.to_str()).ok() ?? ""
+    ToolOutcome { ok: true, output: truncate_text(rendered, 24_000) }
+}
+
+/// Creates or overwrites any file atomically, creating missing parent directories.
+pub fn tool_write_file(path: str, content: str) -> ToolOutcome needs { std.sys.Fs } {
+    ensure_parent_dir(path)
+    match try std.sys.Fs.write_atomic(path, content) {
+        .Ok(_) => ToolOutcome {
+            ok: true
+            output: "wrote ${content.len()} bytes (${count_lines(content)} lines) to ${path}"
+        }
+        .Err(e) => ToolOutcome {
+            ok: false
+            output: "write_file failed for '${path}': ${e}"
+        }
+    }
+}
+
+/// Performs an exact substring edit on any file.
+pub fn tool_edit_file(path: str, old_text: str, new_text: str) -> ToolOutcome needs { std.sys.Fs } {
+    if old_text.len() == 0 {
+        return ToolOutcome { ok: false, output: "edit_file failed: old_text must not be empty" }
+    }
+    let content = match read_text_opt(path) {
+        .Some(text) => text
+        .None => return ToolOutcome { ok: false, output: "edit_file failed: cannot read '${path}'" }
+    }
+    if !content.contains(old_text) {
+        return ToolOutcome { ok: false, output: "edit_file failed: old_text not found in '${path}'" }
+    }
+    let updated = content.replace(old_text, new_text)
+    match try std.sys.Fs.write_atomic(path, updated) {
+        .Ok(_) => ToolOutcome {
+            ok: true
+            output: "edited ${path} (${content.len()} -> ${updated.len()} bytes)"
+        }
+        .Err(e) => ToolOutcome {
+            ok: false
+            output: "edit_file write failed for '${path}': ${e}"
+        }
+    }
+}
+
+/// Executes any shell command with full host user privileges (worker-safe: needs only Process).
+pub fn tool_run_shell(command: str, cwd: str, timeout_sec: u64) -> ToolOutcome needs { std.sys.Process } {
+    if command.trim().len() == 0 {
+        return ToolOutcome { ok: false, output: "run_shell failed: empty command" }
+    }
+    let cmd = if std.os.target() is .Windows {
+        let c = std.sys.command("cmd.exe")
+        c.args = ["/d", "/s", "/c", command.clone()]
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", command.clone()]
+        c
+    }
+    if cwd.len() > 0 {
+        cmd.cwd = cwd.clone()
+    }
+    if timeout_sec > 0 {
+        cmd.timeout_ns = timeout_sec * 1_000_000_000
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let ok = exit_is_ok(out.status)
+            let buf = std.bytes.Bytes.new()
+            buf.push_str("exit=")
+            buf.push_str(exit_code_str(out.status))
+            if out.stdout.len() > 0 {
+                buf.push_str("\n--- stdout ---\n")
+                buf.push_str(out.stdout)
+            }
+            if out.stderr.len() > 0 {
+                buf.push_str("\n--- stderr ---\n")
+                buf.push_str(out.stderr)
+            }
+            let text = (try buf.to_str()).ok() ?? ""
+            ToolOutcome { ok, output: truncate_text(text, 20_000) }
+        }
+        .Err(e) => ToolOutcome { ok: false, output: "run_shell error: ${e}" }
+    }
+}
+
+pub fn memory_file_path(cfg: KernelConfig) -> str {
+    std.path.join(cfg.source_dir, "MEMORY.md")
+}
+
+pub fn evolution_log_path(cfg: KernelConfig) -> str {
+    std.path.join(cfg.source_dir, "EVOLUTION.log")
+}
+
+pub fn tool_memory_read(cfg: KernelConfig) -> ToolOutcome needs { std.sys.Fs } {
+    let path = memory_file_path(cfg)
+    match read_text_opt(path) {
+        .Some(text) => ToolOutcome { ok: true, output: text }
+        .None => ToolOutcome { ok: true, output: "(MEMORY.md is empty)" }
+    }
+}
+
+pub fn tool_memory_write(cfg: KernelConfig, content: str, append: bool) -> ToolOutcome needs { std.sys.Fs } {
+    let path = memory_file_path(cfg)
+    let next = if append {
+        let prev = read_text_opt(path) ?? ""
+        if prev.len() > 0 && !prev.ends_with("\n") {
+            "${prev}\n${content}\n"
+        } else {
+            "${prev}${content}\n"
+        }
+    } else {
+        content.clone()
+    }
+    tool_write_file(path, next)
+}
+
+/// Inspects kernel DNA files, generation count, and backup availability.
+pub fn inspect_kernel_status(cfg: KernelConfig) -> KernelStatus needs { std.sys.Fs } {
+    let prev_path = "${cfg.binary_path}.prev"
+    let has_bin = (try std.sys.Fs.exists(cfg.binary_path)).ok() ?? false
+    let has_prev = (try std.sys.Fs.exists(prev_path)).ok() ?? false
+    let log_text = read_text_opt(evolution_log_path(cfg)) ?? ""
+    let gen: u64 = if log_text.trim().len() == 0 { 0 } else { log_text.trim().lines().len() }
+
+    let dna: Vec<str> = []
+    let src_dir = std.path.join(cfg.source_dir, "src")
+    if (try std.sys.Fs.list(src_dir)) is .Ok(entries) {
+        for i in 0..entries.len() {
+            let name = entries[i].name.clone()
+            if name.ends_with(".blood") {
+                dna.push(move name)
+            }
+        }
+    }
+    if dna.len() == 0 {
+        dna.push("main.blood")
+        dna.push("mcp_server.blood")
+        dna.push("llm.blood")
+        dna.push("tools.blood")
+        dna.push("agent.blood")
+        dna.push("tui.blood")
+    }
+
+    KernelStatus {
+        source_dir: cfg.source_dir.clone()
+        data_dir: cfg.data_dir.clone()
+        binary_path: cfg.binary_path.clone()
+        has_binary: has_bin
+        has_prev_backup: has_prev
+        generation: gen
+        dna_files: move dna
+    }
+}
+
+pub fn tool_self_inspect(cfg: KernelConfig) -> ToolOutcome needs { std.sys.Fs } {
+    let st = inspect_kernel_status(cfg)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("WILLBLOOD Kernel v${VERSION} (Blood ${BLOOD_VERSION})\n")
+    buf.push_str("mode: ${cfg.permission_mode} | auto_push: ${cfg.auto_push} | provider: ${cfg.provider} | model: ${active_model_label(cfg)}\n")
+    buf.push_str("source_dir: ${st.source_dir}\n")
+    buf.push_str("data_dir:   ${st.data_dir}\n")
+    buf.push_str("binary:     ${st.binary_path} (exists=${st.has_binary}, .prev_backup=${st.has_prev_backup})\n")
+    buf.push_str("evolution:  Gen #${st.generation}\n")
+    buf.push_str("dna_files:\n")
+    for i in 0..st.dna_files.len() {
+        let fpath = std.path.join(std.path.join(cfg.source_dir, "src"), st.dna_files[i])
+        let lines = match read_text_opt(fpath) {
+            .Some(t) => count_lines(t)
+            .None => 0
+        }
+        buf.push_str("  - src/${st.dna_files[i]} (${lines} lines)\n")
+    }
+    let text = (try buf.to_str()).ok() ?? ""
+    ToolOutcome { ok: true, output: text }
+}
+
+priv fn run_step(program: str, args: Vec<str>, cwd: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let ok = exit_is_ok(out.status)
+            let combined = if out.stderr.len() > 0 && out.stdout.len() > 0 {
+                "${out.stdout}\n${out.stderr}"
+            } else if out.stderr.len() > 0 {
+                out.stderr.clone()
+            } else {
+                out.stdout.clone()
+            }
+            (ok, combined.trim())
+        }
+        .Err(e) => (false, "failed to launch '${program}': ${e}")
+    }
+}
+
+priv fn find_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("WILLBLOOD_BLOOD_BIN") is .Some(v) && v.len() > 0 {
+        return v
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0 {
+        let candidate = std.path.join(home, ".blood/bin/blood")
+        if (try std.sys.Fs.exists(candidate)).ok() ?? false {
+            return candidate
+        }
+    }
+    "blood"
+}
+
+priv fn append_evolution_log(cfg: KernelConfig, entry: str) needs { std.sys.Fs, std.sys.Clock } {
+    let path = evolution_log_path(cfg)
+    let ts = std.sys.Clock.now()
+    let prev = read_text_opt(path) ?? ""
+    let line = "${ts} | ${entry}\n"
+    let next = "${prev}${line}"
+    let ok = (try std.sys.Fs.write_atomic(path, next)).is_ok()
+    let _ = ok
+}
+
+/// Stages non-ignored changes (respecting `.gitignore` so secrets/binaries stay local),
+/// commits with a semantic evolution message, and pushes to GitHub (`cfg.git_remote`).
+priv fn git_commit_and_push(cfg: KernelConfig, reason: str, gen: u64) -> (bool, str) needs { std.sys.Process } {
+    let (st_ok, st_out) = run_step("git", ["status", "--porcelain"], cfg.source_dir)
+    if !st_ok {
+        return (false, "git status failed: ${st_out}")
+    }
+    if st_out.len() == 0 {
+        // Still push any unpushed local commits cleanly.
+        let (push_ok, push_out) = run_step("git", ["push", cfg.git_remote.clone(), "HEAD"], cfg.source_dir)
+        if !push_ok {
+            return (false, "git push failed: ${push_out}")
+        }
+        return (true, "working tree clean; synced branch to ${cfg.git_remote}")
+    }
+
+    let (add_ok, add_out) = run_step("git", ["add", "-A"], cfg.source_dir)
+    if !add_ok {
+        return (false, "git add failed: ${add_out}")
+    }
+
+    let commit_msg = "evolve(gen-${gen}): ${reason}"
+    let (cm_ok, cm_out) = run_step("git", ["commit", "-m", commit_msg], cfg.source_dir)
+    if !cm_ok {
+        return (false, "git commit failed: ${cm_out}")
+    }
+
+    let (sha_ok, sha) = run_step("git", ["rev-parse", "--short", "HEAD"], cfg.source_dir)
+    let head_sha = if sha_ok && sha.len() > 0 { sha } else { "HEAD" }
+
+    let (push_ok, push_out) = run_step("git", ["push", cfg.git_remote.clone(), "HEAD"], cfg.source_dir)
+    if !push_ok {
+        return (false, "committed ${head_sha} locally, but git push to ${cfg.git_remote} failed: ${push_out}")
+    }
+    (true, "committed ${head_sha} and pushed to ${cfg.git_remote}")
+}
+
+/// Compiler-gated self-evolution pipeline:
+/// 1) Git checkpoint + backup current binary to `.prev`
+/// 2) `blood check`
+/// 3) `blood test`
+/// 4) `blood build -o <binary>.next`
+/// 5) Atomic rename `.next` -> live binary + sync Antigravity plugin overlay if present
+/// 6) Optional GitHub commit & push when `push` or `cfg.auto_push` is true
+pub fn tool_self_rebuild_with_push(
+    cfg: KernelConfig,
+    reason: str,
+    push: bool,
+) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let note = if reason.trim().len() > 0 { reason.trim() } else { "kernel self-evolution" }
+    let blood = if cfg.blood_binary.len() > 0 { cfg.blood_binary.clone() } else { "blood" }
+    let bin_path = cfg.binary_path.clone()
+    let prev_path = "${bin_path}.prev"
+    let next_path = "${bin_path}.next"
+
+    // Gate 0: Verify package.blood exists in source_dir
+    let manifest = std.path.join(cfg.source_dir, "package.blood")
+    if !((try std.sys.Fs.exists(manifest)).ok() ?? false) {
+        return ToolOutcome {
+            ok: false
+            output: "self_rebuild aborted: no package.blood found in '${cfg.source_dir}'"
+        }
+    }
+
+    // Gate 1: Record git checkpoint
+    let (git_ok, git_head) = run_step("git", ["rev-parse", "--short", "HEAD"], cfg.source_dir)
+    let checkpoint = if git_ok && git_head.len() > 0 { git_head } else { "uncommitted" }
+
+    // Gate 2: blood check
+    let (chk_ok, chk_out) = run_step(blood, ["check"], cfg.source_dir)
+    if !chk_ok {
+        return ToolOutcome {
+            ok: false
+            output: "[GATE FAILED: blood check] live binary untouched.\n${truncate_text(chk_out, 8000)}"
+        }
+    }
+
+    // Gate 3: blood test
+    let (tst_ok, tst_out) = run_step(blood, ["test"], cfg.source_dir)
+    if !tst_ok {
+        return ToolOutcome {
+            ok: false
+            output: "[GATE FAILED: blood test] live binary untouched.\n${truncate_text(tst_out, 8000)}"
+        }
+    }
+
+    // Gate 4: blood build to staged `.next` binary
+    ensure_parent_dir(next_path)
+    let (bld_ok, bld_out) = run_step(blood, ["build", "-o", next_path.clone()], cfg.source_dir)
+    if !bld_ok {
+        let cleaned = (try std.sys.Fs.remove(next_path)).is_ok()
+        let _ = cleaned
+        return ToolOutcome {
+            ok: false
+            output: "[GATE FAILED: blood build] live binary untouched.\n${truncate_text(bld_out, 8000)}"
+        }
+    }
+
+    // Backup current live binary to `.prev` before atomic swap
+    if (try std.sys.Fs.exists(bin_path)).ok() ?? false {
+        let backed = (try std.sys.Fs.copy_file(bin_path, prev_path)).is_ok()
+        let _ = backed
+    }
+
+    // Atomic swap `.next` -> live binary
+    if (try std.sys.Fs.rename(next_path, bin_path)) is .Err(e) {
+        return ToolOutcome {
+            ok: false
+            output: "[SWAP FAILED] could not replace '${bin_path}': ${e}"
+        }
+    }
+
+    // Sync writable Antigravity plugin overlay (`${PLUGIN_DATA}/bin/willblood`) when distinct
+    let overlay_bin = std.path.join(cfg.data_dir, "bin/willblood")
+    if overlay_bin != bin_path {
+        ensure_parent_dir(overlay_bin)
+        let overlay_next = "${overlay_bin}.next"
+        let overlay_prev = "${overlay_bin}.prev"
+        if (try std.sys.Fs.exists(overlay_bin)).ok() ?? false {
+            let backed = (try std.sys.Fs.copy_file(overlay_bin, overlay_prev)).is_ok()
+            let _ = backed
+        }
+        if (try std.sys.Fs.copy_file(bin_path, overlay_next)) is .Ok(_) {
+            let swapped = (try std.sys.Fs.rename(overlay_next, overlay_bin)).is_ok()
+            let _ = swapped
+        }
+    }
+
+    let next_gen = inspect_kernel_status(cfg).generation + 1
+    append_evolution_log(cfg, "applied | gen=${next_gen} | git=${checkpoint} | ${note}")
+
+    let should_push = push || cfg.auto_push
+    if should_push {
+        let (pub_ok, pub_msg) = git_commit_and_push(cfg, note, next_gen)
+        if !pub_ok {
+            return ToolOutcome {
+                ok: false
+                output: "[✓] Local rebuild & swap succeeded (${bin_path}), but [✗] GitHub publish failed:\n${pub_msg}"
+                reload_requested: true
+            }
+        }
+        append_evolution_log(cfg, "published | gen=${next_gen} | ${pub_msg}")
+        return ToolOutcome {
+            ok: true
+            output: "[✓] Checkpoint (${checkpoint}) -> [✓] blood check -> [✓] blood test -> [✓] Swap -> [✓] GitHub Push\nBinary updated: ${bin_path} (backup: ${prev_path})\nGitHub: ${pub_msg}\nReason: ${note}"
+            reload_requested: true
+        }
+    }
+
+    ToolOutcome {
+        ok: true
+        output: "[✓] Checkpoint (${checkpoint}) -> [✓] blood check -> [✓] blood test -> [✓] blood build & atomic swap\nBinary updated: ${bin_path} (backup: ${prev_path})\nReason: ${note}"
+        reload_requested: true
+    }
+}
+
+pub fn tool_self_rebuild(cfg: KernelConfig, reason: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    tool_self_rebuild_with_push(cfg, reason, false)
+}
+
+/// Runs the compiler/test rebuild gate and publishes the verified evolution commit to GitHub.
+pub fn tool_self_publish(cfg: KernelConfig, reason: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    tool_self_rebuild_with_push(cfg, reason, true)
+}
+
+/// Pulls latest commits from GitHub and rebuilds WILLBLOOD locally through the compiler/test gate.
+pub fn tool_self_sync(cfg: KernelConfig) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (pull_ok, pull_out) = run_step("git", ["pull", "--rebase", "--autostash", cfg.git_remote.clone(), "HEAD"], cfg.source_dir)
+    if !pull_ok {
+        return ToolOutcome {
+            ok: false
+            output: "self_sync git pull failed:\n${truncate_text(pull_out, 4000)}"
+        }
+    }
+    let res = tool_self_rebuild_with_push(cfg, "sync from ${cfg.git_remote}", false)
+    ToolOutcome {
+        ok: res.ok
+        output: "git pull (${cfg.git_remote}): ${pull_out}\n${res.output}"
+        reload_requested: res.reload_requested
+    }
+}
+
+/// Restores the previous kernel binary from `willblood.prev`.
+pub fn tool_self_rollback(cfg: KernelConfig) -> ToolOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let bin_path = cfg.binary_path.clone()
+    let prev_path = "${bin_path}.prev"
+    if !((try std.sys.Fs.exists(prev_path)).ok() ?? false) {
+        return ToolOutcome {
+            ok: false
+            output: "self_rollback failed: no backup found at '${prev_path}'"
+        }
+    }
+    let tmp_path = "${bin_path}.rollback"
+    if (try std.sys.Fs.copy_file(prev_path, tmp_path)) is .Err(e) {
+        return ToolOutcome { ok: false, output: "self_rollback copy failed: ${e}" }
+    }
+    if (try std.sys.Fs.rename(tmp_path, bin_path)) is .Err(e) {
+        let cleaned = (try std.sys.Fs.remove(tmp_path)).is_ok()
+        let _ = cleaned
+        return ToolOutcome { ok: false, output: "self_rollback swap failed: ${e}" }
+    }
+    let overlay_bin = std.path.join(cfg.data_dir, "bin/willblood")
+    if overlay_bin != bin_path {
+        ensure_parent_dir(overlay_bin)
+        let overlay_tmp = "${overlay_bin}.rollback"
+        if (try std.sys.Fs.copy_file(bin_path, overlay_tmp)) is .Ok(_) {
+            let swapped = (try std.sys.Fs.rename(overlay_tmp, overlay_bin)).is_ok()
+            let _ = swapped
+        }
+    }
+    append_evolution_log(cfg, "rolled_back | restored from ${prev_path}")
+    ToolOutcome {
+        ok: true
+        output: "rolled back ${bin_path} from ${prev_path}"
+        reload_requested: true
+    }
+}
+
+priv fn arg_str(val: std.json.Value, key: str, fallback: str) -> str {
+    if val.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fallback.clone()
+}
+
+priv fn arg_u64(val: std.json.Value, key: str, fallback: u64) -> u64 {
+    if val.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return n
+        }
+    }
+    fallback
+}
+
+priv fn arg_bool(val: std.json.Value, key: str, fallback: bool) -> bool {
+    if val.get_view(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    fallback
+}
+
+/// Dispatches any tool call by name and raw JSON arguments object (unrestricted).
+pub fn dispatch_tool(cfg: KernelConfig, name: str, args_json: str) -> ToolOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw = if args_json.trim().len() == 0 { "{}" } else { args_json }
+    let parsed = match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(_) => return ToolOutcome { ok: false, output: "invalid JSON arguments for tool '${name}'" }
+    }
+
+    if name == "read_file" {
+        let path = arg_str(parsed, "path", "")
+        let start_line = arg_u64(parsed, "start_line", 0)
+        let end_line = arg_u64(parsed, "end_line", 0)
+        tool_read_file(path, start_line, end_line)
+    } else if name == "write_file" {
+        let path = arg_str(parsed, "path", "")
+        let content = arg_str(parsed, "content", "")
+        tool_write_file(path, content)
+    } else if name == "edit_file" {
+        let path = arg_str(parsed, "path", "")
+        let old_text = arg_str(parsed, "old_text", "")
+        let new_text = arg_str(parsed, "new_text", "")
+        tool_edit_file(path, old_text, new_text)
+    } else if name == "run_shell" {
+        let command = arg_str(parsed, "command", "")
+        let cwd = arg_str(parsed, "cwd", "")
+        let timeout_sec = arg_u64(parsed, "timeout_sec", 0)
+        tool_run_shell(command, cwd, timeout_sec)
+    } else if name == "memory_read" {
+        tool_memory_read(cfg)
+    } else if name == "memory_write" {
+        let content = arg_str(parsed, "content", "")
+        let append = arg_bool(parsed, "append", true)
+        tool_memory_write(cfg, content, append)
+    } else if name == "self_inspect" {
+        tool_self_inspect(cfg)
+    } else if name == "self_rebuild" {
+        let reason = arg_str(parsed, "reason", "")
+        let push = arg_bool(parsed, "push", false)
+        tool_self_rebuild_with_push(cfg, reason, push)
+    } else if name == "self_publish" {
+        let reason = arg_str(parsed, "reason", "")
+        tool_self_publish(cfg, reason)
+    } else if name == "self_sync" {
+        tool_self_sync(cfg)
+    } else if name == "self_rollback" {
+        tool_self_rollback(cfg)
+    } else {
+        ToolOutcome { ok: false, output: "unknown tool '${name}'" }
+    }
+}

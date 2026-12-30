@@ -1,0 +1,76 @@
+namespace willblood
+
+/// Builds the MCP `Catalog` exposing all WILLBLOOD unrestricted and self-evolution tools.
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let specs = all_tool_specs()
+    let mcp_tools: Vec<mcp.Tool> = []
+    for i in 0..specs.len() {
+        let schema = mcp.Schema.parse(specs[i].schema_json)?
+        let tool = mcp.Tool.new(
+            specs[i].name.clone(),
+            specs[i].description.clone(),
+            move schema,
+        )
+        mcp_tools.push(move tool)
+    }
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move mcp_tools })?
+}
+
+/// Creates a configured WILLBLOOD MCP `Session` (dual-era: 2025-06-18, 2025-11-25, 2026-07-28).
+pub fn create_mcp_session() -> mcp.Session fails { mcp.Error } {
+    let cfg = mcp.Session.Config.new("willblood", VERSION.clone())
+    let catalog = build_mcp_catalog()?
+    mcp.Session.new(move cfg, move catalog)?
+}
+
+/// Handles one decoded MCP event against WILLBLOOD's unrestricted tool engine (unit-testable).
+pub fn handle_mcp_event(
+    cfg: KernelConfig,
+    mut session: mcp.Session,
+    event: mcp.Event,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match event {
+        .CallTool { call } => {
+            let outcome = dispatch_tool(cfg, call.name, call.arguments_raw)
+            let result = if outcome.ok {
+                mcp.Tool.Result.text(outcome.output)
+            } else {
+                mcp.Tool.Result.error(outcome.output)
+            }
+            let _ = session.reply_tool(call.id, move result)
+        }
+        _ => {}
+    }
+}
+
+/// Runs WILLBLOOD as a pure-Blood stdio MCP server for Antigravity App / CLI / IDE plugins.
+pub fn run_mcp_stdio(cfg: KernelConfig) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let session = match try create_mcp_session() {
+        .Ok(s) => s
+        .Err(e) => {
+            std.sys.Stdio.eprintln("willblood mcp init failed: ${e}")
+            return
+        }
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let next_ev = match try runner.next(mut session) {
+            .Ok(ev) => ev
+            .Err(e) => {
+                std.sys.Stdio.eprintln("willblood mcp stdio read error: ${e}")
+                break
+            }
+        }
+        let .Some(ev) = next_ev else {
+            break
+        }
+        handle_mcp_event(cfg, mut session, ev)
+        if (try runner.flush(mut session)) is .Err(e) {
+            std.sys.Stdio.eprintln("willblood mcp stdio flush error: ${e}")
+            break
+        }
+    }
+    if (try runner.flush(mut session)) is .Err(e) {
+        std.sys.Stdio.eprintln("willblood mcp stdio final flush error: ${e}")
+    }
+}

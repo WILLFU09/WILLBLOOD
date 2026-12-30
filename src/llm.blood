@@ -1,0 +1,772 @@
+namespace willblood
+
+/// One tool invocation requested by an LLM.
+@derive(std.Eq, std.Show)
+pub struct ToolCallReq {
+    pub id: str
+    pub name: str
+    pub arguments_json: str
+}
+
+/// Provider-agnostic chat history message.
+pub struct ChatMsg {
+    pub role: str
+    pub content: str
+    pub tool_call_id: str = ""
+    pub tool_name: str = ""
+    pub tool_calls: Vec<ToolCallReq> = []
+}
+
+/// Unified response returned by any LLM backend (Antigravity CLI, OpenAI, Anthropic, Gemini, or Mock).
+pub struct LlmReply {
+    pub text: str = ""
+    pub tool_calls: Vec<ToolCallReq> = []
+    pub agy_conversation_id: str = ""
+    pub tool_traces: Vec<str> = []
+    pub usage_summary: str = ""
+}
+
+/// Failure raised by an LLM provider call or response parser.
+@derive(std.Eq, std.Show)
+pub struct LlmError {
+    pub message: str
+}
+
+/// Effectful service seam for LLM inference so live code uses `LlmProvider.Live`
+/// and tests swap in deterministic mock layers. Marked `shareable` for TUI `fork` workers.
+pub shareable service LlmProvider {
+    fn complete(
+        cfg: KernelConfig,
+        system_prompt: str,
+        messages: [ChatMsg],
+        tools: [ToolSpec],
+        agy_conv_id: str,
+    ) -> LlmReply fails { LlmError };
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity CLI (`agy`) official headless backend — consumes Antigravity quota
+// ---------------------------------------------------------------------------
+
+/// Builds official `agy` headless arguments with `--dangerously-skip-permissions`.
+pub fn build_agy_args(cfg: KernelConfig, prompt: str, agy_conv_id: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "-p",
+        prompt.clone(),
+        "--output-format",
+        "stream-json",
+        "--dangerously-skip-permissions",
+    ]
+    if cfg.agy_model.len() > 0 {
+        args.push("--model")
+        args.push(cfg.agy_model.clone())
+    }
+    if cfg.agy_effort.len() > 0 {
+        args.push("--effort")
+        args.push(cfg.agy_effort.clone())
+    }
+    if agy_conv_id.len() > 0 {
+        args.push("--conversation")
+        args.push(agy_conv_id.clone())
+    }
+    args
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn json_field_u64(obj: std.json.Value, key: str) -> u64 {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return n
+        }
+    }
+    0
+}
+
+priv fn format_usage_obj(usage: std.json.Value) -> str {
+    let in_tok = json_field_u64(usage, "input_tokens")
+    let out_tok = json_field_u64(usage, "output_tokens")
+    let total = json_field_u64(usage, "total_tokens")
+    if total > 0 || in_tok > 0 || out_tok > 0 {
+        "in=${in_tok} out=${out_tok} total=${total}"
+    } else {
+        ""
+    }
+}
+
+/// Parses `agy --output-format stream-json` NDJSON (or single-object `--output-format json`).
+pub fn parse_agy_ndjson(raw: str) -> LlmReply fails { LlmError } {
+    let conv_id = ""
+    let final_response = ""
+    let deltas = std.bytes.Bytes.new()
+    let traces: Vec<str> = []
+    let usage_str = ""
+    let saw_result = false
+
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0 || !line.starts_with("{") {
+            continue
+        }
+        let parsed = match try std.json.Value.parse(line) {
+            .Ok(v) => v
+            .Err(_) => continue
+        }
+
+        let ev = json_field_str(parsed, "event")
+        if ev == "init" {
+            let cid = json_field_str(parsed, "conversation_id")
+            if cid.len() > 0 { conv_id = cid }
+        } else if ev == "step_update" {
+            if parsed.get_view("step_update") is .Some(su) {
+                let cid = json_field_str(su.to_owned(), "conversation_id")
+                if cid.len() > 0 { conv_id = cid }
+                let su_owned = su.to_owned()
+                let stype = json_field_str(su_owned, "step_type")
+                let state = json_field_str(su_owned, "state")
+                let delta = json_field_str(su_owned, "text_delta")
+                if delta.len() > 0 {
+                    deltas.push_str(delta)
+                }
+                if stype == "tool" && state == "DONE" {
+                    let tname = json_field_str(su_owned, "tool_name")
+                    if tname.len() > 0 {
+                        traces.push("agy tool: ${tname}")
+                    }
+                }
+            }
+        } else if ev == "result" {
+            saw_result = true
+            if parsed.get_view("result") is .Some(res_v) {
+                let res = res_v.to_owned()
+                let cid = json_field_str(res, "conversation_id")
+                if cid.len() > 0 { conv_id = cid }
+                let status = json_field_str(res, "status")
+                let err_msg = json_field_str(res, "error")
+                if status.len() > 0 && status != "SUCCESS" {
+                    let detail = if err_msg.len() > 0 { err_msg } else { status }
+                    fail LlmError { message: "agy returned ${status}: ${detail}" }
+                }
+                final_response = json_field_str(res, "response")
+                if res.get_view("usage") is .Some(u) {
+                    usage_str = format_usage_obj(u.to_owned())
+                }
+            }
+        } else if parsed.get_view("status") is .Some(_) && parsed.get_view("response") is .Some(_) {
+            // Single-envelope `--output-format json` fallback
+            saw_result = true
+            let cid = json_field_str(parsed, "conversation_id")
+            if cid.len() > 0 { conv_id = cid }
+            let status = json_field_str(parsed, "status")
+            let err_msg = json_field_str(parsed, "error")
+            if status.len() > 0 && status != "SUCCESS" {
+                let detail = if err_msg.len() > 0 { err_msg } else { status }
+                fail LlmError { message: "agy returned ${status}: ${detail}" }
+            }
+            final_response = json_field_str(parsed, "response")
+            if parsed.get_view("usage") is .Some(u) {
+                usage_str = format_usage_obj(u.to_owned())
+            }
+        }
+    }
+
+    let text = if final_response.len() > 0 {
+        final_response.trim()
+    } else {
+        let streamed = (try deltas.to_str()).ok() ?? ""
+        if streamed.len() > 0 {
+            streamed.trim()
+        } else if saw_result {
+            ""
+        } else {
+            fail LlmError { message: "no valid agy JSON events in output" }
+        }
+    }
+
+    LlmReply {
+        text
+        tool_calls: []
+        agy_conversation_id: conv_id
+        tool_traces: move traces
+        usage_summary: usage_str
+    }
+}
+
+priv fn build_agy_turn_prompt(system_prompt: str, messages: [ChatMsg], agy_conv_id: str) -> str {
+    let last_user = ""
+    for i in 0..messages.len() {
+        if messages[i].role == "user" {
+            last_user = messages[i].content.clone()
+        }
+    }
+    if agy_conv_id.len() > 0 || system_prompt.len() == 0 {
+        last_user
+    } else {
+        "${system_prompt}\n\n---\nUser request:\n${last_user}"
+    }
+}
+
+priv fn complete_antigravity(
+    cfg: KernelConfig,
+    system_prompt: str,
+    messages: [ChatMsg],
+    agy_conv_id: str,
+) -> LlmReply needs { std.sys.Process } fails { LlmError } {
+    let prompt = build_agy_turn_prompt(system_prompt, messages, agy_conv_id)
+    let cmd = std.sys.command(cfg.agy_binary)
+    cmd.args = build_agy_args(cfg, prompt, agy_conv_id)
+    cmd.cwd = cfg.source_dir.clone()
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o
+        .Err(e) => fail LlmError {
+            message: "failed to run '${cfg.agy_binary}' (install Antigravity CLI and run `agy` once to sign in, or switch via `/provider openai|anthropic|gemini`): ${e}"
+        }
+    }
+    if out.stdout.trim().len() == 0 {
+        fail LlmError {
+            message: "agy exited without JSON output (exit=${exit_code_str(out.status)}): ${out.stderr.trim()}"
+        }
+    }
+    parse_agy_ndjson(out.stdout)?
+}
+
+/// Queries live Antigravity quota via official `agy usage --json`.
+pub fn fetch_agy_usage(cfg: KernelConfig) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(cfg.agy_binary)
+    cmd.args = ["usage", "--json"]
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if out.stdout.trim().len() > 0 {
+                out.stdout.trim()
+            } else if out.stderr.trim().len() > 0 {
+                out.stderr.trim()
+            } else {
+                "agy usage returned empty output (exit=${exit_code_str(out.status)})"
+            }
+        }
+        .Err(e) => "could not run '${cfg.agy_binary} usage --json': ${e}"
+    }
+}
+
+/// Lists available Antigravity model slugs via official `agy models`.
+pub fn fetch_agy_models(cfg: KernelConfig) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(cfg.agy_binary)
+    cmd.args = ["models"]
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            if out.stdout.trim().len() > 0 {
+                out.stdout.trim()
+            } else if out.stderr.trim().len() > 0 {
+                out.stderr.trim()
+            } else {
+                "agy models returned empty output"
+            }
+        }
+        .Err(e) => "could not run '${cfg.agy_binary} models': ${e}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible API codec (OpenAI / DeepSeek / OpenRouter / Ollama)
+// ---------------------------------------------------------------------------
+
+/// Serializes an OpenAI Chat Completions JSON request with tool declarations.
+pub fn build_openai_body(
+    model: str,
+    system_prompt: str,
+    messages: [ChatMsg],
+    tools: [ToolSpec],
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, model)
+    b.push_str(",\"messages\":[")
+    let first = true
+    if system_prompt.len() > 0 {
+        b.push_str("{\"role\":\"system\",\"content\":")
+        std.json.push_str(mut b, system_prompt)
+        b.push_byte('}')
+        first = false
+    }
+    for i in 0..messages.len() {
+        if !first { b.push_byte(',') }
+        first = false
+        let m = messages[i].clone()
+        b.push_str("{\"role\":")
+        std.json.push_str(mut b, m.role)
+        if m.role == "tool" {
+            b.push_str(",\"tool_call_id\":")
+            std.json.push_str(mut b, m.tool_call_id)
+            b.push_str(",\"content\":")
+            std.json.push_str(mut b, m.content)
+        } else {
+            b.push_str(",\"content\":")
+            std.json.push_str(mut b, m.content)
+            if m.tool_calls.len() > 0 {
+                b.push_str(",\"tool_calls\":[")
+                for j in 0..m.tool_calls.len() {
+                    if j > 0 { b.push_byte(',') }
+                    b.push_str("{\"id\":")
+                    std.json.push_str(mut b, m.tool_calls[j].id)
+                    b.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                    std.json.push_str(mut b, m.tool_calls[j].name)
+                    b.push_str(",\"arguments\":")
+                    std.json.push_str(mut b, m.tool_calls[j].arguments_json)
+                    b.push_str("}}")
+                }
+                b.push_byte(']')
+            }
+        }
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+    if tools.len() > 0 {
+        b.push_str(",\"tools\":[")
+        for i in 0..tools.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+            std.json.push_str(mut b, tools[i].name)
+            b.push_str(",\"description\":")
+            std.json.push_str(mut b, tools[i].description)
+            b.push_str(",\"parameters\":")
+            b.push_str(tools[i].schema_json)
+            b.push_str("}}")
+        }
+        b.push_byte(']')
+    }
+    b.push_byte('}')
+    (try b.to_str()).ok() ?? "{}"
+}
+
+/// Parses an OpenAI Chat Completions JSON response into `LlmReply`.
+pub fn parse_openai_response(body: str) -> LlmReply fails { LlmError } {
+    let root = match try std.json.Value.parse(body) {
+        .Ok(v) => v
+        .Err(_) => fail LlmError { message: "openai returned invalid JSON" }
+    }
+    if root.get_view("error") is .Some(err_v) {
+        let msg = json_field_str(err_v.to_owned(), "message")
+        fail LlmError { message: "openai API error: ${msg}" }
+    }
+    let choices = match root.get_view("choices") {
+        .Some(c) => c.to_owned()
+        .None => fail LlmError { message: "openai response missing choices" }
+    }
+    let first_choice = match choices.at_view(0) {
+        .Some(c) => c.to_owned()
+        .None => fail LlmError { message: "openai choices array is empty" }
+    }
+    let msg = match first_choice.get_view("message") {
+        .Some(m) => m.to_owned()
+        .None => fail LlmError { message: "openai choice missing message" }
+    }
+    let text = json_field_str(msg, "content")
+    let calls: Vec<ToolCallReq> = []
+    if msg.get_view("tool_calls") is .Some(tc_arr_v) {
+        let tc_arr = tc_arr_v.to_owned()
+        for i in 0..tc_arr.len() {
+            if tc_arr.at_view(i) is .Some(item_v) {
+                let item = item_v.to_owned()
+                let id = json_field_str(item, "id")
+                if item.get_view("function") is .Some(fn_v) {
+                    let fn_obj = fn_v.to_owned()
+                    let name = json_field_str(fn_obj, "name")
+                    let args = json_field_str(fn_obj, "arguments")
+                    calls.push(ToolCallReq { id, name, arguments_json: args })
+                }
+            }
+        }
+    }
+    LlmReply { text, tool_calls: move calls }
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages API codec
+// ---------------------------------------------------------------------------
+
+/// Serializes an Anthropic `/v1/messages` request with tool declarations.
+pub fn build_anthropic_body(
+    model: str,
+    system_prompt: str,
+    messages: [ChatMsg],
+    tools: [ToolSpec],
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, model)
+    b.push_str(",\"max_tokens\":4096")
+    if system_prompt.len() > 0 {
+        b.push_str(",\"system\":")
+        std.json.push_str(mut b, system_prompt)
+    }
+    b.push_str(",\"messages\":[")
+    for i in 0..messages.len() {
+        if i > 0 { b.push_byte(',') }
+        let m = messages[i].clone()
+        if m.role == "tool" {
+            b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
+            std.json.push_str(mut b, m.tool_call_id)
+            b.push_str(",\"content\":")
+            std.json.push_str(mut b, m.content)
+            b.push_str("}]}")
+        } else if m.role == "assistant" && m.tool_calls.len() > 0 {
+            b.push_str("{\"role\":\"assistant\",\"content\":[")
+            let need_comma = false
+            if m.content.len() > 0 {
+                b.push_str("{\"type\":\"text\",\"text\":")
+                std.json.push_str(mut b, m.content)
+                b.push_byte('}')
+                need_comma = true
+            }
+            for j in 0..m.tool_calls.len() {
+                if need_comma { b.push_byte(',') }
+                need_comma = true
+                let raw_args = if m.tool_calls[j].arguments_json.trim().len() > 0 {
+                    m.tool_calls[j].arguments_json.clone()
+                } else {
+                    "{}"
+                }
+                b.push_str("{\"type\":\"tool_use\",\"id\":")
+                std.json.push_str(mut b, m.tool_calls[j].id)
+                b.push_str(",\"name\":")
+                std.json.push_str(mut b, m.tool_calls[j].name)
+                b.push_str(",\"input\":")
+                b.push_str(raw_args)
+                b.push_byte('}')
+            }
+            b.push_str("]}")
+        } else {
+            b.push_str("{\"role\":")
+            std.json.push_str(mut b, m.role)
+            b.push_str(",\"content\":")
+            std.json.push_str(mut b, m.content)
+            b.push_byte('}')
+        }
+    }
+    b.push_byte(']')
+    if tools.len() > 0 {
+        b.push_str(",\"tools\":[")
+        for i in 0..tools.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"name\":")
+            std.json.push_str(mut b, tools[i].name)
+            b.push_str(",\"description\":")
+            std.json.push_str(mut b, tools[i].description)
+            b.push_str(",\"input_schema\":")
+            b.push_str(tools[i].schema_json)
+            b.push_byte('}')
+        }
+        b.push_byte(']')
+    }
+    b.push_byte('}')
+    (try b.to_str()).ok() ?? "{}"
+}
+
+/// Parses an Anthropic `/v1/messages` JSON response into `LlmReply`.
+pub fn parse_anthropic_response(body: str) -> LlmReply fails { LlmError } {
+    let root = match try std.json.Value.parse(body) {
+        .Ok(v) => v
+        .Err(_) => fail LlmError { message: "anthropic returned invalid JSON" }
+    }
+    if root.get_view("error") is .Some(err_v) {
+        let msg = json_field_str(err_v.to_owned(), "message")
+        fail LlmError { message: "anthropic API error: ${msg}" }
+    }
+    let content = match root.get_view("content") {
+        .Some(c) => c.to_owned()
+        .None => fail LlmError { message: "anthropic response missing content" }
+    }
+    let text_buf = std.bytes.Bytes.new()
+    let calls: Vec<ToolCallReq> = []
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(blk_v) {
+            let blk = blk_v.to_owned()
+            let btype = json_field_str(blk, "type")
+            if btype == "text" {
+                let piece = json_field_str(blk, "text")
+                if text_buf.len() > 0 && piece.len() > 0 {
+                    text_buf.push_byte('\n')
+                }
+                text_buf.push_str(piece)
+            } else if btype == "tool_use" {
+                let id = json_field_str(blk, "id")
+                let name = json_field_str(blk, "name")
+                let args = match blk.get_view("input") {
+                    .Some(inp) => inp.to_owned().encode()
+                    .None => "{}"
+                }
+                calls.push(ToolCallReq { id, name, arguments_json: args })
+            }
+        }
+    }
+    let text = (try text_buf.to_str()).ok() ?? ""
+    LlmReply { text, tool_calls: move calls }
+}
+
+// ---------------------------------------------------------------------------
+// Google Gemini generateContent API codec
+// ---------------------------------------------------------------------------
+
+/// Serializes a Gemini `generateContent` JSON request with `functionDeclarations`.
+pub fn build_gemini_body(
+    system_prompt: str,
+    messages: [ChatMsg],
+    tools: [ToolSpec],
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    if system_prompt.len() > 0 {
+        b.push_str("\"systemInstruction\":{\"parts\":[{\"text\":")
+        std.json.push_str(mut b, system_prompt)
+        b.push_str("}]},")
+    }
+    b.push_str("\"contents\":[")
+    for i in 0..messages.len() {
+        if i > 0 { b.push_byte(',') }
+        let m = messages[i].clone()
+        if m.role == "tool" {
+            b.push_str("{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":")
+            std.json.push_str(mut b, m.tool_name)
+            b.push_str(",\"response\":{\"output\":")
+            std.json.push_str(mut b, m.content)
+            b.push_str("}}}]}")
+        } else if m.role == "assistant" {
+            b.push_str("{\"role\":\"model\",\"parts\":[")
+            let need_comma = false
+            if m.content.len() > 0 {
+                b.push_str("{\"text\":")
+                std.json.push_str(mut b, m.content)
+                b.push_byte('}')
+                need_comma = true
+            }
+            for j in 0..m.tool_calls.len() {
+                if need_comma { b.push_byte(',') }
+                need_comma = true
+                let raw_args = if m.tool_calls[j].arguments_json.trim().len() > 0 {
+                    m.tool_calls[j].arguments_json.clone()
+                } else {
+                    "{}"
+                }
+                b.push_str("{\"functionCall\":{\"name\":")
+                std.json.push_str(mut b, m.tool_calls[j].name)
+                b.push_str(",\"args\":")
+                b.push_str(raw_args)
+                b.push_str("}}")
+            }
+            b.push_str("]}")
+        } else {
+            b.push_str("{\"role\":\"user\",\"parts\":[{\"text\":")
+            std.json.push_str(mut b, m.content)
+            b.push_str("}]}")
+        }
+    }
+    b.push_byte(']')
+    if tools.len() > 0 {
+        b.push_str(",\"tools\":[{\"functionDeclarations\":[")
+        for i in 0..tools.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_str("{\"name\":")
+            std.json.push_str(mut b, tools[i].name)
+            b.push_str(",\"description\":")
+            std.json.push_str(mut b, tools[i].description)
+            b.push_str(",\"parameters\":")
+            b.push_str(tools[i].schema_json)
+            b.push_byte('}')
+        }
+        b.push_str("]}]")
+    }
+    b.push_byte('}')
+    (try b.to_str()).ok() ?? "{}"
+}
+
+/// Parses a Gemini `generateContent` JSON response into `LlmReply`.
+pub fn parse_gemini_response(body: str) -> LlmReply fails { LlmError } {
+    let root = match try std.json.Value.parse(body) {
+        .Ok(v) => v
+        .Err(_) => fail LlmError { message: "gemini returned invalid JSON" }
+    }
+    if root.get_view("error") is .Some(err_v) {
+        let msg = json_field_str(err_v.to_owned(), "message")
+        fail LlmError { message: "gemini API error: ${msg}" }
+    }
+    let cands = match root.get_view("candidates") {
+        .Some(c) => c.to_owned()
+        .None => fail LlmError { message: "gemini response missing candidates" }
+    }
+    let first = match cands.at_view(0) {
+        .Some(c) => c.to_owned()
+        .None => fail LlmError { message: "gemini candidates array is empty" }
+    }
+    let content = match first.get_view("content") {
+        .Some(c) => c.to_owned()
+        .None => return LlmReply {}
+    }
+    let parts = match content.get_view("parts") {
+        .Some(p) => p.to_owned()
+        .None => return LlmReply {}
+    }
+    let text_buf = std.bytes.Bytes.new()
+    let calls: Vec<ToolCallReq> = []
+    for i in 0..parts.len() {
+        if parts.at_view(i) is .Some(pv) {
+            let part = pv.to_owned()
+            let t = json_field_str(part, "text")
+            if t.len() > 0 {
+                if text_buf.len() > 0 { text_buf.push_byte('\n') }
+                text_buf.push_str(t)
+            }
+            if part.get_view("functionCall") is .Some(fcv) {
+                let fc = fcv.to_owned()
+                let name = json_field_str(fc, "name")
+                let args = match fc.get_view("args") {
+                    .Some(a) => a.to_owned().encode()
+                    .None => "{}"
+                }
+                calls.push(ToolCallReq { id: "gem_${i}", name, arguments_json: args })
+            }
+        }
+    }
+    let text = (try text_buf.to_str()).ok() ?? ""
+    LlmReply { text, tool_calls: move calls }
+}
+
+// ---------------------------------------------------------------------------
+// Live HTTP execution for OpenAI / Anthropic / Gemini
+// ---------------------------------------------------------------------------
+
+priv struct JsonPost {
+    url: str
+    body: str
+    header_name: str = ""
+    header_val: str = ""
+    extra_name: str = ""
+    extra_val: str = ""
+}
+
+priv fn post_json(p: JsonPost) -> str needs { http.Client } fails { LlmError } {
+    let req = http.ClientRequest.post(p.url).with_json_body(p.body)
+    if p.header_name.len() > 0 {
+        req = match try req.with_header(p.header_name, p.header_val) {
+            .Ok(r) => r
+            .Err(_) => fail LlmError { message: "invalid HTTP header '${p.header_name}'" }
+        }
+    }
+    if p.extra_name.len() > 0 {
+        req = match try req.with_header(p.extra_name, p.extra_val) {
+            .Ok(r) => r
+            .Err(_) => fail LlmError { message: "invalid HTTP header '${p.extra_name}'" }
+        }
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r
+        .Err(e) => fail LlmError { message: "HTTP request to ${p.url} failed: ${e}" }
+    }
+    let resp_text = std.text.from_utf8_lossy(resp.body.view_of())
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail LlmError { message: "HTTP ${resp.status} from ${p.url}: ${truncate_text(resp_text, 600)}" }
+    }
+    resp_text
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    if url.ends_with("/") && url.len() > 1 {
+        let cut = url.len() - 1
+        let head: view str = url[0..cut]
+        head.to_owned()
+    } else {
+        url.clone()
+    }
+}
+
+priv fn complete_openai(
+    cfg: KernelConfig,
+    system_prompt: str,
+    messages: [ChatMsg],
+    tools: [ToolSpec],
+) -> LlmReply needs { http.Client } fails { LlmError } {
+    let key = cfg.openai_api_key.expose().to_owned()
+    let base = trim_trailing_slash(cfg.openai_base_url)
+    let url = "${base}/chat/completions"
+    let body = build_openai_body(cfg.openai_model, system_prompt, messages, tools)
+    let auth_name = if key.len() > 0 { "Authorization" } else { "" }
+    let auth_val = if key.len() > 0 { "Bearer ${key}" } else { "" }
+    let resp_text = post_json(JsonPost { url, body, header_name: auth_name, header_val: auth_val })?
+    parse_openai_response(resp_text)?
+}
+
+priv fn complete_anthropic(
+    cfg: KernelConfig,
+    system_prompt: str,
+    messages: [ChatMsg],
+    tools: [ToolSpec],
+) -> LlmReply needs { http.Client } fails { LlmError } {
+    let key = cfg.anthropic_api_key.expose().to_owned()
+    if key.len() == 0 {
+        fail LlmError { message: "missing API key in env var '${cfg.anthropic_api_key_env}'" }
+    }
+    let base = trim_trailing_slash(cfg.anthropic_base_url)
+    let url = "${base}/v1/messages"
+    let body = build_anthropic_body(cfg.anthropic_model, system_prompt, messages, tools)
+    let resp_text = post_json(JsonPost {
+        url
+        body
+        header_name: "x-api-key"
+        header_val: key
+        extra_name: "anthropic-version"
+        extra_val: "2023-06-01"
+    })?
+    parse_anthropic_response(resp_text)?
+}
+
+priv fn complete_gemini(
+    cfg: KernelConfig,
+    system_prompt: str,
+    messages: [ChatMsg],
+    tools: [ToolSpec],
+) -> LlmReply needs { http.Client } fails { LlmError } {
+    let key = cfg.gemini_api_key.expose().to_owned()
+    if key.len() == 0 {
+        fail LlmError { message: "missing API key in env var '${cfg.gemini_api_key_env}'" }
+    }
+    let base = trim_trailing_slash(cfg.gemini_base_url)
+    let url = "${base}/v1beta/models/${cfg.gemini_model}:generateContent"
+    let body = build_gemini_body(system_prompt, messages, tools)
+    let resp_text = post_json(JsonPost {
+        url
+        body
+        header_name: "x-goog-api-key"
+        header_val: key
+    })?
+    parse_gemini_response(resp_text)?
+}
+
+/// Production `LlmProvider` layer routing between Antigravity (`agy`), OpenAI, Anthropic, and Gemini.
+pub layer LlmProvider.Live: LlmProvider needs { std.sys.Process, http.Client } {
+    fn complete(
+        cfg: KernelConfig,
+        system_prompt: str,
+        messages: [ChatMsg],
+        tools: [ToolSpec],
+        agy_conv_id: str,
+    ) -> LlmReply fails { LlmError } {
+        if cfg.provider == "antigravity" {
+            complete_antigravity(cfg, system_prompt, messages, agy_conv_id)?
+        } else if cfg.provider == "openai" {
+            complete_openai(cfg, system_prompt, messages, tools)?
+        } else if cfg.provider == "anthropic" {
+            complete_anthropic(cfg, system_prompt, messages, tools)?
+        } else if cfg.provider == "gemini" {
+            complete_gemini(cfg, system_prompt, messages, tools)?
+        } else {
+            fail LlmError { message: "unknown provider '${cfg.provider}' (expected antigravity, openai, anthropic, or gemini)" }
+        }
+    }
+}

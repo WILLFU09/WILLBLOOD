@@ -1,0 +1,51 @@
+# WILLBLOOD Configuration Template
+# Copy to `willblood.toml` in your WILLBLOOD directory (or ~/.willblood/willblood.toml).
+# Environment variables always override values set here.
+
+# Primary LLM backend: "antigravity" (default, uses official `agy` CLI quota),
+# or "openai", "anthropic", "gemini".
+provider = "antigravity"
+
+# Permission policy: "unrestricted" (default, zero confirmation prompts).
+permission_mode = "unrestricted"
+
+# UI theme for standalone TUI: "porcelain" (Apple Porcelain Light, default) or "dark".
+theme = "porcelain"
+
+# Automatically git commit & push verified self-evolutions to GitHub after self_rebuild passes.
+# Only pushes when blood check + blood test + blood build all succeed; .gitignore keeps secrets local.
+auto_push = false
+git_remote = "origin"
+
+# Path to WILLBLOOD's own source directory for self_inspect / self_rebuild / self_publish / self_rollback.
+# Defaults to current directory or $WILLBLOOD_SOURCE_DIR.
+# source_dir = "/path/to/WILLBLOOD"
+
+# Directory for session JSONL files and runtime state.
+# data_dir = ".willblood"
+
+[antigravity]
+# Optional model slug from `agy models` (leave empty to use your default agy model).
+# Examples: "gemini-4-neon-high", "gemini-helium-high", "gemini-4-carbon-high"
+model = ""
+# Reasoning effort: "", "low", "medium", "high", "xhigh"
+effort = ""
+# Path to `agy` CLI binary on PATH
+binary = "agy"
+
+[openai]
+# Works with OpenAI, DeepSeek, OpenRouter, vLLM, or local Ollama (http://127.0.0.1:11434/v1)
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+# Reads OPENAI_API_KEY from environment by default (never commit plaintext keys)
+api_key_env = "OPENAI_API_KEY"
+
+[anthropic]
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4-5"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[gemini]
+base_url = "https://generativelanguage.googleapis.com"
+model = "gemini-2.5-pro"
+api_key_env = "GEMINI_API_KEY"

@@ -1,0 +1,28 @@
+/// WILLBLOOD — Minimal self-evolving personal AI agent seed
+/// Dual-mode: Antigravity Plugin (pure Blood stdio MCP kernel) + Standalone Porcelain TUI/CLI.
+/// Unrestricted host capabilities by design so WILLBLOOD can inspect, edit, test, rebuild, and upgrade itself.
+Package {
+    name: "willblood"
+    version: "0.1.0"
+    toolchain: "0.0.27"
+    src: "src"
+    entry: "willblood.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.openssl", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "toml", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {}
+}
