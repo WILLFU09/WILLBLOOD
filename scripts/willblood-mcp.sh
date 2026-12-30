@@ -4,7 +4,15 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 DATA_DIR="${WILLBLOOD_PLUGIN_DATA:-${PLUGIN_DATA:-$ROOT_DIR/.willblood}}"
-SRC_DIR="${WILLBLOOD_SOURCE_DIR:-$ROOT_DIR}"
+
+# Prefer explicit WILLBLOOD_SOURCE_DIR, else ~/WILLBLOOD (writable git clone for self-evolution), else plugin root.
+if [ -n "${WILLBLOOD_SOURCE_DIR:-}" ]; then
+  SRC_DIR="$WILLBLOOD_SOURCE_DIR"
+elif [ -f "$HOME/WILLBLOOD/package.blood" ]; then
+  SRC_DIR="$HOME/WILLBLOOD"
+else
+  SRC_DIR="$ROOT_DIR"
+fi
 
 export PATH="$HOME/.blood/bin:$HOME/.local/blood:$PATH"
 export WILLBLOOD_SOURCE_DIR="$SRC_DIR"

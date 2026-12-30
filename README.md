@@ -22,6 +22,7 @@ WILLBLOOD/
 ├── plugin.json                # Official Antigravity v1 plugin manifest
 ├── mcp_config.json            # Pure-Blood stdio MCP server launcher config
 ├── scripts/willblood-mcp.sh   # Writable-overlay launcher (prefers live rebuilt binary)
+├── scripts/install-to-app.sh  # One-command local installer for Antigravity App & CLI
 ├── agents/willblood.md        # Custom Antigravity agent (mainAgent: true, eager policy)
 ├── skills/self-evolve/        # /self-evolve self-modification runbook
 ├── rules/AGENTS.md            # Always-on kernel & Porcelain aesthetic rules
@@ -31,7 +32,7 @@ WILLBLOOD/
 └── src/
     ├── main.blood             # Unified entry: tui (default), mcp, ask, inspect, rebuild, publish, sync, rollback, usage
     ├── mcp_server.blood       # Pure-Blood dual-era stdio MCP server (pkg/mcp + mcp.stdio)
-    ├── llm.blood              # Antigravity `agy` headless NDJSON + OpenAI / Anthropic / Gemini (OpenSSL 3 TLS)
+    ├── llm.blood              # Antigravity `agy` headless NDJSON + OpenAI / Anthropic / Gemini (pure-Blood TLS 1.3)
     ├── tools.blood            # Unrestricted primitives + compiler-gated self_rebuild / self_publish / self_sync / self_rollback
     ├── agent.blood            # Autonomous ReAct loop + JSONL session persistence + KERNEL.md/MEMORY.md injection
     ├── tui.blood              # Apple Porcelain Light TUI (pkg/tui) with non-blocking `fork` worker + Dark toggle
@@ -42,25 +43,36 @@ WILLBLOOD/
 
 ## Quick Start
 
-### 1. Prerequisites
-- **Blood `0.0.27`** (`curl -fsSL https://blood-lang.org/install.sh | sh && export PATH="$HOME/.blood/bin:$PATH"`)
-- **Clang 16+** and **OpenSSL 3** (`libssl-dev` on Ubuntu/Debian)
-- **Antigravity CLI (`agy`)** signed in once with Google (for default Antigravity quota), or an `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`
+### 1. One-Command Install into Antigravity App (Recommended)
 
-### 2. Build & Test
+Clones `WILLFU09/WILLBLOOD` to `~/WILLBLOOD` (writable Git repo for local self-evolution & GitHub auto-push), installs Blood `0.0.27` if missing, builds `bin/willblood`, and registers the plugin into **Antigravity App** & **CLI**:
+
 ```sh
-git clone https://github.com/WILLFU09/WILLBLOOD.git
-cd WILLBLOOD
-blood test
-blood build -o bin/willblood
+curl -fsSL https://raw.githubusercontent.com/WILLFU09/WILLBLOOD/main/scripts/install-to-app.sh | sh
 ```
 
-### 3. Use as an Antigravity Plugin (Mode A)
+Or install directly from GitHub via `agy` CLI (auto-syncs to **Antigravity App → Plugins → Installed**):
+
 ```sh
-agy plugin validate ./
-agy plugin install ./
-# Then select the "willblood" agent in Antigravity App or run:
-agy --agent willblood
+agy plugin install https://github.com/WILLFU09/WILLBLOOD
+```
+
+After installing, open **Antigravity App → Plugins → Installed → WILLBLOOD** (or select custom agent **`willblood`** / invoke `/self-evolve`), or run `agy --agent willblood` in terminal.
+
+### 2. Prerequisites (Manual Build)
+- **Blood `0.0.27`** (`curl -fsSL https://blood-lang.org/install.sh | sh && export PATH="$HOME/.blood/bin:$PATH"`)
+- **Clang 16+** (Xcode Command Line Tools on macOS, or `clang` on Linux — pure-Blood TLS needs no OpenSSL C library)
+- **Antigravity App / CLI (`agy`)** signed in once with Google (for default Antigravity quota), or an `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`
+
+### 3. Manual Build & Test
+```sh
+git clone https://github.com/WILLFU09/WILLBLOOD.git ~/WILLBLOOD
+cd ~/WILLBLOOD
+blood test
+blood build -o bin/willblood
+agy plugin install ~/WILLBLOOD
+# (If agy CLI is not on PATH, symlink directly for Antigravity App:)
+# mkdir -p ~/.gemini/config/plugins && ln -s ~/WILLBLOOD ~/.gemini/config/plugins/willblood
 ```
 
 ### 4. Use Standalone Porcelain TUI / CLI (Mode B)

@@ -201,8 +201,7 @@ pub fn main() {
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         terminal.TermWakeSys,
-        tls.openssl.Sys,
-        tls.openssl.Live,
+        tls.Unaudited,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig {
             allow_http: true,
